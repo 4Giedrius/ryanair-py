@@ -8,6 +8,10 @@ This is a Python library for interacting with the Ryanair API to search for flig
 
 ## Key Commands
 
+### Python Execution
+- **IMPORTANT**: Always use `env/bin/python3` to run Python scripts in this project
+- Example: `env/bin/python3 test_weekend_logic.py`
+
 ### Testing
 - Run tests: `pytest` or `python -m pytest tests/`
 - Run specific test: `pytest tests/test_ryanair.py::TestRyanair::test_get_cheapest_flights`
