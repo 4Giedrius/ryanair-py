@@ -333,12 +333,140 @@ def search_flights(
         time.sleep(1)
         print("====================")
 
+# Warm country airports - comment out any you don't want to search
+WARM_AIRPORTS = [
+    # Spain
+    'BCN',  # Barcelona
+    'MAD',  # Madrid
+    'AGP',  # Malaga
+    'ALC',  # Alicante
+    'PMI',  # Palma, Mallorca
+    'LPA',  # Las Palmas, Gran Canaria
+    'TFS',  # Tenerife South
+    'IBZ',  # Ibiza
+    'VLC',  # Valencia
+    'SVQ',  # Seville
+    'BIO',  # Bilbao
+    'SDR',  # Santander
+    
+    # Italy
+    'FCO',  # Rome Fiumicino
+    'CIA',  # Rome Ciampino
+    'MXP',  # Milan Malpensa
+    'BGY',  # Milan Bergamo
+    'LIN',  # Milan Linate
+    'NAP',  # Naples
+    'CTA',  # Catania, Sicily
+    'PMO',  # Palermo, Sicily
+    'BRI',  # Bari
+    'VCE',  # Venice
+    'FLR',  # Florence
+    'PSA',  # Pisa
+    'BOL',  # Bologna
+    'RMI',  # Rimini
+    'PSR',  # Pescara
+    'REG',  # Reggio Calabria
+    'TSF',  # Treviso
+    'TRN',  # Turin
+    
+    # Greece
+    'ATH',  # Athens
+    'SKG',  # Thessaloniki
+    'RHO',  # Rhodes
+    'HER',  # Heraklion, Crete
+    'CHQ',  # Chania, Crete
+    'CFU',  # Corfu
+    'ZTH',  # Zakynthos
+    'KGS',  # Kos
+    'JTR',  # Santorini
+    'MYK',  # Mykonos
+    'KVA',  # Kavala
+    
+    # Portugal
+    'LIS',  # Lisbon
+    'OPO',  # Porto
+    'FAO',  # Faro
+    'FNC',  # Funchal, Madeira
+    'TER',  # Terceira, Azores
+    'PDL',  # Ponta Delgada, Azores
+    
+    # Cyprus
+    'LCA',  # Larnaca
+    'PFO',  # Paphos
+    
+    # Malta
+    'MLA',  # Malta
+    
+    # Croatia
+    'ZAG',  # Zagreb
+    'SPU',  # Split
+    'DBV',  # Dubrovnik
+    'ZAD',  # Zadar
+    'PUY',  # Pula
+    'RJK',  # Rijeka
+    'BWK',  # Bol, Brac Island
+    
+    # Turkey (European part + popular destinations)
+    'IST',  # Istanbul
+    'SAW',  # Istanbul Sabiha
+    'AYT',  # Antalya
+    'DLM',  # Dalaman
+    'BJV',  # Bodrum
+    'ESB',  # Ankara
+    'ADB',  # Izmir
+    'TZX',  # Trabzon
+    'GZT',  # Gaziantep
+    
+    # Montenegro
+    'TGD',  # Podgorica
+    'TIV',  # Tivat
+    
+    # Albania
+    'TIA',  # Tirana
+    
+    # North Macedonia
+    'SKP',  # Skopje
+    
+    # Bulgaria
+    'SOF',  # Sofia
+    'BOJ',  # Burgas
+    'VAR',  # Varna
+    'PDV',  # Plovdiv
+    
+    # Serbia
+    'BEG',  # Belgrade
+    'INI',  # Niš
+    
+    # Bosnia and Herzegovina
+    'SJJ',  # Sarajevo
+    'BNX',  # Banja Luka
+    'OMO',  # Mostar
+    
+    # Slovenia (warmer southern regions)
+    'LJU',  # Ljubljana
+    'PUY',  # Pula (Croatian coast, close to Slovenia)
+    
+    # Southern France (warm regions)
+    'NCE',  # Nice
+    'MRS',  # Marseille
+    'TLS',  # Toulouse
+    'MPL',  # Montpellier
+    'CCF',  # Carcassonne
+    'PGF',  # Perpignan
+    'BIA',  # Bastia, Corsica
+    'AJA',  # Ajaccio, Corsica
+]
+
 # Example usage:
 if __name__ == "__main__":
-    #destinations = ['MT'] # Added more warm countries
-    #destinations = ['ES', 'IT', 'GR', 'PT', 'CY', 'MT', 'HR', 'ME', 'AL', 'TR'] # Added more warm countries
-
-    destinations = []
+    # Use warm airports filter
+    destinations = WARM_AIRPORTS
+    
+    # Alternative: Use specific countries (uncomment to use instead)
+    # destinations = ['ES', 'IT', 'GR', 'PT', 'CY', 'MT', 'HR', 'TR', 'ME', 'AL']
+    
+    # Alternative: Search all destinations (uncomment to use instead)
+    # destinations = []
     search_flights(
         origin_country='LT',
         destinations=destinations,
