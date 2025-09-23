@@ -141,10 +141,10 @@ def search_flights(
     max_duration_days: int = 7, 
     start_date: str = "2025-04-01", 
     end_date: str = "2025-05-30",
-    outbound_start_weekday: int = 3,  # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
-    outbound_end_weekday: int = 5,    # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
-    inbound_start_weekday: int = 7,   # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
-    inbound_end_weekday: int = 2      # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
+    outbound_start_weekday: int = None,  # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun (None = all weekdays)
+    outbound_end_weekday: int = None,    # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun (None = all weekdays)
+    inbound_start_weekday: int = None,   # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun (None = all weekdays)
+    inbound_end_weekday: int = None      # 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun (None = all weekdays)
 ):
     """
     Search for flights from origin country to multiple destinations
@@ -156,10 +156,10 @@ def search_flights(
         max_duration_days (int): Maximum duration of the trip in days
         start_date (str): Start date for the search in 'YYYY-MM-DD' format
         end_date (str): End date for the search in 'YYYY-MM-DD' format
-        outbound_start_weekday (int): First allowed outbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun)
-        outbound_end_weekday (int): Last allowed outbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun)
-        inbound_start_weekday (int): First allowed inbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun)
-        inbound_end_weekday (int): Last allowed inbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun)
+        outbound_start_weekday (int): First allowed outbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun) - None for all weekdays
+        outbound_end_weekday (int): Last allowed outbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun) - None for all weekdays
+        inbound_start_weekday (int): First allowed inbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun) - None for all weekdays
+        inbound_end_weekday (int): Last allowed inbound weekday (1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun) - None for all weekdays
     """
     #origin_airports = api.get_airports_by_country(origin_country)
     origin_airports = ['KUN', 'VNO']
@@ -180,8 +180,25 @@ def search_flights(
     weekday_names = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']  # Index 0 unused, 1-7 for days
     print(f"📅 Weekend Configuration:")
     print(f"   Weekday Numbers: 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun")
-    print(f"   Outbound: {weekday_names[outbound_start_weekday]} to {weekday_names[outbound_end_weekday]} ({outbound_start_weekday}→{outbound_end_weekday})")
-    print(f"   Inbound:  {weekday_names[inbound_start_weekday]} to {weekday_names[inbound_end_weekday]} ({inbound_start_weekday}→{inbound_end_weekday})")
+    
+    if outbound_start_weekday is None or outbound_end_weekday is None:
+        print(f"   Outbound: All weekdays (1→7)")
+    else:
+        print(f"   Outbound: {weekday_names[outbound_start_weekday]} to {weekday_names[outbound_end_weekday]} ({outbound_start_weekday}→{outbound_end_weekday})")
+    
+    if inbound_start_weekday is None or inbound_end_weekday is None:
+        print(f"   Inbound:  All weekdays (1→7)")
+    else:
+        print(f"   Inbound:  {weekday_names[inbound_start_weekday]} to {weekday_names[inbound_end_weekday]} ({inbound_start_weekday}→{inbound_end_weekday})")
+    
+    
+    # Display visual indicators explanation
+    print(f"🎨 Visual Indicators Legend:")
+    print(f"   💰 Price: 💰💰💰 (≤50€) | 💰💰 (≤100€) | 💰 (≤150€) | 💸 (≥300€)")
+    print(f"   📅 Duration: ⚡ (1-2 days) | 📅 (3-6 days) | 📅📅 (7+ days)")
+    print(f"   🏖️ Destinations: 🇬🇧 (UK) | 🏖️ (Barcelona) | ☀️ (Malaga/Alicante) | 🏛️ (Rome/Madrid) | 🍀 (Ireland)")
+    print(f"   ⭐ Efficiency: 🌟🌟🌟 🚀💎 (Perfect - ∞ ratio) | ⭐⭐⭐ (≥2.5) | ⭐⭐ (≥2.0) | ⭐ (≥1.5)")
+    print(f"   🎯 Quality: 🎯 (High efficiency >200) | ✨ (Good efficiency >150)")
     print("=" * 80)
     
     # Find and display optimal long weekend opportunities
@@ -206,18 +223,21 @@ def search_flights(
         week_dates = [week_start + timedelta(days=i) for i in range(7)]
         week_holidays = [d for d in week_dates if d.date() in public_holidays]
         
-        # Convert user weekday numbers (1-7) to Python weekday numbers (0-6)
-        # User: 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
-        # Python: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
-        outbound_start_py = (outbound_start_weekday - 1) % 7
-        outbound_end_py = (outbound_end_weekday - 1) % 7
-        inbound_start_py = (inbound_start_weekday - 1) % 7  
-        inbound_end_py = (inbound_end_weekday - 1) % 7
-        
-        # Calculate outbound window based on user-specified weekdays
-        # Find the first occurrence of outbound_start_weekday in this week
-        outbound_start = week_start + timedelta(days=outbound_start_py)
-        outbound_end = week_start + timedelta(days=outbound_end_py)
+        # Handle weekday restrictions (None means all weekdays allowed)
+        if outbound_start_weekday is None or outbound_end_weekday is None:
+            # All weekdays allowed for outbound
+            outbound_start = week_start  # Monday
+            outbound_end = week_start + timedelta(days=6)  # Sunday
+        else:
+            # Convert user weekday numbers (1-7) to Python weekday numbers (0-6)
+            # User: 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun
+            # Python: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
+            outbound_start_py = (outbound_start_weekday - 1) % 7
+            outbound_end_py = (outbound_end_weekday - 1) % 7
+            
+            # Calculate outbound window based on user-specified weekdays
+            outbound_start = week_start + timedelta(days=outbound_start_py)
+            outbound_end = week_start + timedelta(days=outbound_end_py)
         
         # Ensure outbound window is within the search period
         if outbound_start < from_date:
@@ -228,18 +248,27 @@ def search_flights(
         # Calculate return window based on user-specified weekdays and duration
         base_return_start = outbound_start + timedelta(days=min_duration_days)
         
-        # Find the appropriate return weekdays
-        if inbound_start_py <= inbound_end_py:
-            # Normal case: Sunday to Tuesday (6,0,1 in Python numbering)
-            days_to_add_start = (inbound_start_py - base_return_start.weekday()) % 7
-            days_to_add_end = (inbound_end_py - base_return_start.weekday()) % 7
+        if inbound_start_weekday is None or inbound_end_weekday is None:
+            # All weekdays allowed for inbound
+            return_start = base_return_start
+            return_end = base_return_start + timedelta(days=max_duration_days - min_duration_days + 6)  # Extended window
         else:
-            # Wrap-around case: Saturday to Monday (5,6,0 in Python numbering)
-            days_to_add_start = (inbound_start_py - base_return_start.weekday()) % 7
-            days_to_add_end = (inbound_end_py - base_return_start.weekday() + 7) % 7
+            # Convert user weekday numbers to Python weekday numbers
+            inbound_start_py = (inbound_start_weekday - 1) % 7  
+            inbound_end_py = (inbound_end_weekday - 1) % 7
             
-        return_start = base_return_start + timedelta(days=days_to_add_start)
-        return_end = base_return_start + timedelta(days=days_to_add_end)
+            # Find the appropriate return weekdays
+            if inbound_start_py <= inbound_end_py:
+                # Normal case: Sunday to Tuesday (6,0,1 in Python numbering)
+                days_to_add_start = (inbound_start_py - base_return_start.weekday()) % 7
+                days_to_add_end = (inbound_end_py - base_return_start.weekday()) % 7
+            else:
+                # Wrap-around case: Saturday to Monday (5,6,0 in Python numbering)
+                days_to_add_start = (inbound_start_py - base_return_start.weekday()) % 7
+                days_to_add_end = (inbound_end_py - base_return_start.weekday() + 7) % 7
+                
+            return_start = base_return_start + timedelta(days=days_to_add_start)
+            return_end = base_return_start + timedelta(days=days_to_add_end)
         
         # Extend return window for holiday weeks
         if week_holidays:
@@ -265,8 +294,16 @@ def search_flights(
                 duration_days = int(duration_seconds // 86400)
                 duration_hours = int((duration_seconds % 86400) // 3600)
                 
-                # Check if the trip meets the duration criteria
-                #if trip.totalPrice <= max_price and duration_days >= min_duration_days and duration_days <= max_duration_days:
+                # Check if the trip meets the duration and price criteria
+                if not (trip.totalPrice <= max_price and 
+                        duration_days >= min_duration_days and 
+                        duration_days <= max_duration_days):
+                    continue
+                
+                # Check if return flight is within the allowed end date
+                if trip.inbound.departureTime.date() > period_end.date():
+                    continue
+                
                 weekdays_used = count_weekdays(
                     trip.outbound.departureTime, 
                     trip.inbound.departureTime,
@@ -298,6 +335,36 @@ def search_flights(
             enhanced_trips.sort(key=lambda x: (-x[5], x[0].totalPrice))  # -efficiency_score, then price
             
             for trip, duration_days, duration_hours, weekdays_used, ratio, efficiency_score in enhanced_trips:
+                # Price indicators
+                price_indicator = ""
+                if trip.totalPrice <= 50:
+                    price_indicator = "💰💰💰"  # Super cheap
+                elif trip.totalPrice <= 100:
+                    price_indicator = "💰💰"    # Cheap
+                elif trip.totalPrice <= 150:
+                    price_indicator = "💰"      # Good price
+                elif trip.totalPrice >= 300:
+                    price_indicator = "💸"      # Expensive
+                
+                # Simplified Duration indicators
+                duration_indicator = ""
+                if duration_days >= 7:
+                    duration_indicator = "📅📅"     # Long trip (7+ days)
+                elif duration_days >= 3:
+                    duration_indicator = "📅"       # Medium trip (3-6 days)  
+                else:
+                    duration_indicator = "⚡"       # Short trip (1-2 days)
+                
+                # Airport/Destination indicators
+                dest_indicator = ""
+                popular_destinations = {
+                    'BCN': '🏖️', 'MAD': '🏛️', 'LTN': '🇬🇧', 'STN': '🇬🇧', 'DUB': '🍀',
+                    'FCO': '🏛️', 'CIA': '🏛️', 'NAP': '🍕', 'ATH': '🏛️', 'PMI': '🏝️',
+                    'IBZ': '🎉', 'AGP': '☀️', 'ALC': '☀️', 'LPA': '🌴', 'TFS': '🌋'
+                }
+                if trip.outbound.destination in popular_destinations:
+                    dest_indicator = popular_destinations[trip.outbound.destination]
+                
                 # Enhanced star system with better thresholds
                 stars = ''
                 if ratio == float('inf'):
@@ -323,8 +390,17 @@ def search_flights(
                 else:
                     ratio_str = f"{ratio:.1f}"
                 
+                # Combine all indicators
+                all_indicators = f"{price_indicator}{duration_indicator}{dest_indicator}{stars} {efficiency_indicator}".strip()
+                
+                # Enhanced duration display
+                if duration_hours > 0:
+                    duration_display = f"{duration_days}d {duration_hours}h"
+                else:
+                    duration_display = f"{duration_days}d"
+                
                 print(f"{trip.outbound.origin} => {trip.outbound.destination} {trip.outbound.destinationFull} {round(trip.totalPrice)}€ "
-                      f"({duration_days} days, {duration_hours} hours, {weekdays_used} weekdays, ratio: {ratio_str}){stars} {efficiency_indicator}")
+                      f"({duration_display}, {weekdays_used} weekdays, ratio: {ratio_str}) {all_indicators}")
                 print(f"{trip.outbound.departureTime.strftime('%Y-%m-%d %H:%M')} [{trip.outbound.departureTime.strftime('%a')}] || "
                       f"[{trip.inbound.departureTime.strftime('%a')}] {trip.inbound.departureTime.strftime('%Y-%m-%d %H:%M')}")
                 print()
@@ -459,6 +535,8 @@ WARM_AIRPORTS = [
 
 # Example usage:
 if __name__ == "__main__":
+    destinations = []
+
     # Use warm airports filter
     destinations = WARM_AIRPORTS
     
@@ -466,18 +544,25 @@ if __name__ == "__main__":
     # destinations = ['ES', 'IT', 'GR', 'PT', 'CY', 'MT', 'HR', 'TR', 'ME', 'AL']
     
     # Alternative: Search all destinations (uncomment to use instead)
-    # destinations = []
     search_flights(
         origin_country='LT',
         destinations=destinations,
-        max_price=150,
-        min_duration_days=2,
-        max_duration_days=5,
-        start_date="2025-09-02",
-        end_date="2025-11-30",
-        outbound_start_weekday=4,  # 3=Wed
-        outbound_end_weekday=6,    # 5=Fri
-        inbound_start_weekday=7,   # 7=Sun
-        inbound_end_weekday=1      # 2=Tue
+        max_price=300,
+        min_duration_days=4,
+        max_duration_days=7,
+        start_date="2025-10-06",
+        end_date="2025-10-18",
+        # Example configurations:
+        # For all weekdays: set all to None
+        outbound_start_weekday=None,  # All weekdays allowed
+        outbound_end_weekday=None,    # All weekdays allowed
+        inbound_start_weekday=None,   # All weekdays allowed
+        inbound_end_weekday=None      # All weekdays allowed
+        
+        # Alternative: Specific weekend optimization (uncomment to use)
+        # outbound_start_weekday=4,  # Thursday
+        # outbound_end_weekday=6,    # Saturday
+        # inbound_start_weekday=7,   # Sunday
+        # inbound_end_weekday=1      # Monday
     )
 
