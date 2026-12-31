@@ -11,6 +11,7 @@ import {
   weekdayMon0,
 } from "./datetime";
 import type {
+  BookingLink,
   DailyFare,
   DayBreakdown,
   DestinationPreset,
@@ -43,8 +44,62 @@ export const CITY_BREAK_AIRPORTS = new Set([
   "WMI", "WRO", "BER", "CGN", "HHN", "NRN", "NUE", "DUB", "STN", "LTN", "MAN",
   "EDI", "BRS", "LPL", "BHX", "BVA", "CRL", "EIN", "CPH", "BLL", "ARN", "OSL",
   "TRF", "GOT", "HEL", "ATH", "MLA", "SOF", "OTP", "ZAG", "DBV", "SPU", "ZAD",
-  "TIA", "TGD", "RIX", "TLL",
+  "TIA", "TGD", "RIX", "TLL", "AMS", "CDG", "ZRH", "GVA", "BRU", "IST", "DTM",
+  "NCE", "KUT",
 ]);
+
+export interface AirlineGroupInfo {
+  key: string;
+  label: string;
+  short: string;
+  badgeClass: string;
+}
+
+const AIRLINE_GROUP_MAP: Record<string, AirlineGroupInfo> = {
+  FR: { key: "ryanair", label: "Ryanair", short: "FR", badgeClass: "bg-blue-100 text-[#073590] border-blue-200" },
+  RK: { key: "ryanair", label: "Ryanair", short: "FR", badgeClass: "bg-blue-100 text-[#073590] border-blue-200" },
+  RR: { key: "ryanair", label: "Ryanair", short: "FR", badgeClass: "bg-blue-100 text-[#073590] border-blue-200" },
+  LW: { key: "ryanair", label: "Ryanair", short: "FR", badgeClass: "bg-blue-100 text-[#073590] border-blue-200" },
+  W6: { key: "wizz", label: "Wizz Air", short: "W6", badgeClass: "bg-fuchsia-100 text-fuchsia-800 border-fuchsia-200" },
+  W4: { key: "wizz", label: "Wizz Air", short: "W4", badgeClass: "bg-fuchsia-100 text-fuchsia-800 border-fuchsia-200" },
+  W9: { key: "wizz", label: "Wizz Air", short: "W9", badgeClass: "bg-fuchsia-100 text-fuchsia-800 border-fuchsia-200" },
+  BT: { key: "airbaltic", label: "airBaltic", short: "BT", badgeClass: "bg-lime-100 text-lime-900 border-lime-300" },
+  DY: { key: "norwegian", label: "Norwegian", short: "DY", badgeClass: "bg-rose-100 text-rose-800 border-rose-200" },
+  D8: { key: "norwegian", label: "Norwegian", short: "D8", badgeClass: "bg-rose-100 text-rose-800 border-rose-200" },
+  U2: { key: "easyjet", label: "easyJet", short: "U2", badgeClass: "bg-orange-100 text-orange-800 border-orange-200" },
+  EC: { key: "easyjet", label: "easyJet", short: "EC", badgeClass: "bg-orange-100 text-orange-800 border-orange-200" },
+  DS: { key: "easyjet", label: "easyJet", short: "DS", badgeClass: "bg-orange-100 text-orange-800 border-orange-200" },
+  VY: { key: "vueling", label: "Vueling", short: "VY", badgeClass: "bg-amber-100 text-amber-900 border-amber-300" },
+  HV: { key: "transavia", label: "Transavia", short: "HV", badgeClass: "bg-emerald-100 text-emerald-800 border-emerald-200" },
+  TO: { key: "transavia", label: "Transavia", short: "TO", badgeClass: "bg-emerald-100 text-emerald-800 border-emerald-200" },
+  SK: { key: "sas", label: "SAS", short: "SK", badgeClass: "bg-indigo-100 text-indigo-800 border-indigo-200" },
+  AY: { key: "finnair", label: "Finnair", short: "AY", badgeClass: "bg-sky-100 text-sky-900 border-sky-200" },
+  LO: { key: "lot", label: "LOT", short: "LO", badgeClass: "bg-blue-100 text-blue-900 border-blue-200" },
+  EW: { key: "eurowings", label: "Eurowings", short: "EW", badgeClass: "bg-pink-100 text-pink-800 border-pink-200" },
+  LX: { key: "swiss", label: "SWISS", short: "LX", badgeClass: "bg-red-100 text-red-800 border-red-200" },
+  OS: { key: "austrian", label: "Austrian", short: "OS", badgeClass: "bg-red-100 text-red-800 border-red-200" },
+  SN: { key: "brussels", label: "Brussels Airlines", short: "SN", badgeClass: "bg-indigo-100 text-indigo-800 border-indigo-200" },
+  TK: { key: "turkish", label: "Turkish Airlines", short: "TK", badgeClass: "bg-rose-100 text-rose-900 border-rose-200" },
+  PC: { key: "pegasus", label: "Pegasus", short: "PC", badgeClass: "bg-yellow-100 text-yellow-900 border-yellow-300" },
+};
+
+export function getAirlineGroup(carrierCode: string, fallbackName?: string): AirlineGroupInfo {
+  const code = (carrierCode || "FR").toUpperCase();
+  const known = AIRLINE_GROUP_MAP[code];
+  if (known) return known;
+  return {
+    key: code.toLowerCase(),
+    label: fallbackName || code,
+    short: code,
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+  };
+}
+
+export function getTripAirlineFilterKey(trip: ScoredTrip): string {
+  const outKey = getAirlineGroup(trip.outboundCarrierCode, trip.outboundCarrierName).key;
+  const inKey = getAirlineGroup(trip.inboundCarrierCode, trip.inboundCarrierName).key;
+  return outKey === inKey ? outKey : "mixed";
+}
 
 export const WEIGHT_PRESETS: Record<WeightsPreset, [number, number, number]> = {
   balanced: [0.38, 0.37, 0.25],
@@ -226,7 +281,6 @@ export function calculateTimingMetrics(
   const inDepMin = timeMinutesFromDateTime(inbound.departureTime);
   const inArrMin = timeMinutesFromDateTime(inbound.arrivalTime);
 
-  // Penalties for inconvenient departures/arrivals
   if (outDepMin < 360) score -= 18;
   else if (outDepMin < 405) score -= 8;
 
@@ -237,7 +291,6 @@ export function calculateTimingMetrics(
 
   if (inArrMin >= 30 && inArrMin < 270) score -= 12;
 
-  // Bonuses for worker-friendly weekend flight times
   if (weekdayMon0(outbound.departureTime) < 5 && outDepMin >= 1050 && outDepMin <= 1290) {
     score += 8;
   }
@@ -267,6 +320,77 @@ export function buildBookingUrls(outbound: DailyFare, inbound: DailyFare): strin
   ];
 }
 
+function normalizeKiwiUrl(rawUrl?: string): string | null {
+  if (!rawUrl) return null;
+  if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) return rawUrl;
+  return `https://www.kiwi.com${rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl}`;
+}
+
+export function buildBookingLinks(
+  outbound: DailyFare,
+  inbound: DailyFare,
+  providerBookingUrl?: string
+): BookingLink[] {
+  const outGroup = getAirlineGroup(outbound.carrierCode, outbound.carrierName).key;
+  const inGroup = getAirlineGroup(inbound.carrierCode, inbound.carrierName).key;
+  const sameOrigin = outbound.origin === inbound.destination;
+  const kiwiUrl = normalizeKiwiUrl(providerBookingUrl);
+
+  if (outGroup === "ryanair" && inGroup === "ryanair") {
+    const urls = buildBookingUrls(outbound, inbound);
+    if (urls.length === 1) {
+      return [{ label: "Book on Ryanair", url: urls[0], kind: "direct" }];
+    }
+    return [
+      { label: "Book Out", url: urls[0], kind: "direct" },
+      { label: "Book Back", url: urls[1], kind: "direct" },
+    ];
+  }
+
+  const links: BookingLink[] = [];
+  if (sameOrigin && outGroup === inGroup) {
+    if (outGroup === "wizz") {
+      links.push({
+        label: "Book on Wizz Air",
+        url: `https://wizzair.com/en-gb/booking/select-flight/${outbound.origin}/${outbound.destination}/${outbound.day}/${inbound.day}/1/0/0/null`,
+        kind: "direct",
+      });
+    } else if (outGroup === "airbaltic") {
+      links.push({
+        label: "Book on airBaltic",
+        url: `https://www.airbaltic.com/en/book-flight?originCode=${outbound.origin}&destinCode=${outbound.destination}&departureDate=${outbound.day}&returnDate=${inbound.day}&tripType=roundtrip&numAdt=1`,
+        kind: "direct",
+      });
+    } else if (outGroup === "norwegian") {
+      const dOut = parseWallDate(outbound.day);
+      const dIn = parseWallDate(inbound.day);
+      const dMonth = `${dOut.year}${String(dOut.month).padStart(2, "0")}`;
+      const rMonth = `${dIn.year}${String(dIn.month).padStart(2, "0")}`;
+      links.push({
+        label: "Book on Norwegian",
+        url: `https://www.norwegian.com/en/ipc/availability/avaday?D_City=${outbound.origin}&A_City=${outbound.destination}&D_Day=${String(dOut.day).padStart(2, "0")}&D_Month=${dMonth}&R_Day=${String(dIn.day).padStart(2, "0")}&R_Month=${rMonth}&TripType=2&AdultCount=1`,
+        kind: "direct",
+      });
+    } else if (outGroup === "easyjet") {
+      links.push({
+        label: "Book on easyJet",
+        url: `https://www.easyjet.com/en/buy/flights?dep=${outbound.origin}&dest=${outbound.destination}&dd=${outbound.day}&rd=${inbound.day}&apax=1`,
+        kind: "direct",
+      });
+    }
+  }
+
+  if (kiwiUrl) {
+    links.push({
+      label: links.length > 0 ? "Kiwi" : "Book on Kiwi",
+      url: kiwiUrl,
+      kind: "kiwi",
+    });
+  }
+
+  return links;
+}
+
 export function scoreTrip(
   outbound: DailyFare,
   inbound: DailyFare,
@@ -276,11 +400,21 @@ export function scoreTrip(
     freeDepartureAfter?: string | null;
     freeArrivalBefore?: string | null;
     weights?: [number, number, number];
+    totalPriceOverride?: number;
+    source?: "ryanair" | "kiwi";
+    providerBookingUrl?: string;
   } = {}
 ): ScoredTrip {
   const nights = diffDaysIso(outbound.day, inbound.day);
-  const totalPrice = round2(outbound.price + inbound.price);
+  const totalPrice =
+    options.totalPriceOverride !== undefined
+      ? round2(options.totalPriceOverride)
+      : round2((outbound.price ?? 0) + (inbound.price ?? 0));
   const isOpenJaw = outbound.origin !== inbound.destination;
+  const outCarrierCode = (outbound.carrierCode || "FR").toUpperCase();
+  const inCarrierCode = (inbound.carrierCode || "FR").toUpperCase();
+  const isMixedAirline = outCarrierCode !== inCarrierCode;
+
   const freeDep = options.freeDepartureAfter === undefined ? "17:00" : options.freeDepartureAfter;
   const freeArr = options.freeArrivalBefore === undefined ? "09:00" : options.freeArrivalBefore;
   const [wPrice, wLeave, wTiming] = options.weights || WEIGHT_PRESETS.balanced;
@@ -315,8 +449,10 @@ export function scoreTrip(
     wPrice * priceScore + wLeave * leaveScore + wTiming * timing.timingScore
   );
 
+  const bookingLinks = buildBookingLinks(outbound, inbound, options.providerBookingUrl);
+
   return {
-    id: `${outbound.origin}-${outbound.destination}-${outbound.day}-${inbound.day}-${inbound.destination}`,
+    id: `${outCarrierCode}-${inCarrierCode}-${outbound.origin}-${outbound.destination}-${outbound.departureTime}-${inbound.departureTime}-${inbound.destination}`,
     outbound,
     inbound,
     destinationName: route.destinationName,
@@ -324,6 +460,12 @@ export function scoreTrip(
     countryCode: route.countryCode,
     countryName: route.countryName,
     isOpenJaw,
+    isMixedAirline,
+    outboundCarrierCode: outCarrierCode,
+    outboundCarrierName: outbound.carrierName || outCarrierCode,
+    inboundCarrierCode: inCarrierCode,
+    inboundCarrierName: inbound.carrierName || inCarrierCode,
+    source: options.source || "ryanair",
     totalPrice,
     currency: outbound.currency,
     nights,
@@ -340,7 +482,8 @@ export function scoreTrip(
     leaveScore,
     timingScore: timing.timingScore,
     overallScore,
-    bookingUrls: buildBookingUrls(outbound, inbound),
+    bookingUrls: bookingLinks.map((l) => l.url),
+    bookingLinks,
   };
 }
 
@@ -370,11 +513,18 @@ export function buildTripsFromMatrix(
   matrix: FareMatrix,
   params: SearchFilterParams,
   publicHolidays: Record<string, string>
-): { allTrips: ScoredTrip[]; displayedTrips: ScoredTrip[]; byDestination: Record<string, ScoredTrip[]> } {
+): {
+  allTrips: ScoredTrip[];
+  displayedTrips: ScoredTrip[];
+  byDestination: Record<string, ScoredTrip[]>;
+  airlineCounts: Record<string, { label: string; count: number; badgeClass: string }>;
+} {
   const includeSet = new Set(params.includedDestinations.map((c) => c.toUpperCase()));
   const excludeSet = new Set(params.excludedDestinations.map((c) => c.toUpperCase()));
+  const originSet = new Set(params.origins.map((c) => c.toUpperCase()));
   const outWeekSet = params.outboundWeekdays.length > 0 ? new Set(params.outboundWeekdays) : null;
   const inWeekSet = params.inboundWeekdays.length > 0 ? new Set(params.inboundWeekdays) : null;
+  const selectedAirlines = new Set(params.selectedAirlines.map((s) => s.toLowerCase()));
   const weights = WEIGHT_PRESETS[params.weightsPreset] || WEIGHT_PRESETS.balanced;
 
   const effStart = params.activeWindow ? params.activeWindow.startDate : params.startDate;
@@ -382,8 +532,18 @@ export function buildTripsFromMatrix(
   const minNights = params.activeWindow ? Math.max(1, diffDaysIso(effStart, effEnd) - 1) : params.minNights;
   const maxNights = params.activeWindow ? diffDaysIso(effStart, effEnd) + 1 : params.maxNights;
 
-  const allTrips: ScoredTrip[] = [];
+  const deduped = new Map<string, ScoredTrip>();
+  const consider = (trip: ScoredTrip) => {
+    if (params.maxPrice !== null && trip.totalPrice > params.maxPrice) return;
+    if (params.maxLeaveDays !== null && trip.leaveDays > params.maxLeaveDays) return;
+    const key = trip.id;
+    const existing = deduped.get(key);
+    if (!existing || trip.totalPrice < existing.totalPrice) {
+      deduped.set(key, trip);
+    }
+  };
 
+  // 1. Pair Ryanair direct monthly legs
   for (const [dest, outFares] of Object.entries(matrix.outboundByDest)) {
     if (excludeSet.has(dest)) continue;
     const route = matrix.routeMeta[dest];
@@ -411,20 +571,86 @@ export function buildTripsFromMatrix(
         if (inWeekSet && !inWeekSet.has(weekdayMon0(inF.day))) continue;
         if (params.avoidRedeye && timeMinutesFromDateTime(inF.departureTime) < 390) continue;
         if (diffHoursWallDateTime(outF.arrivalTime, inF.departureTime) <= 3) continue;
-        if (params.maxPrice !== null && outF.price + inF.price > params.maxPrice) continue;
+        if (params.maxPrice !== null && (outF.price ?? 0) + (inF.price ?? 0) > params.maxPrice) continue;
 
-        const trip = scoreTrip(outF, inF, route, publicHolidays, {
-          freeDepartureAfter: params.freeDepartureAfter,
-          freeArrivalBefore: params.freeArrivalBefore,
-          weights,
-        });
-        if (params.maxLeaveDays !== null && trip.leaveDays > params.maxLeaveDays) continue;
-        allTrips.push(trip);
+        consider(
+          scoreTrip(outF, inF, route, publicHolidays, {
+            freeDepartureAfter: params.freeDepartureAfter,
+            freeArrivalBefore: params.freeArrivalBefore,
+            weights,
+            source: "ryanair",
+          })
+        );
       }
     }
   }
 
-  const sortedAll = sortTrips(allTrips, params.sortBy);
+  // 2. Merge Kiwi multi-airline direct round-trips
+  if (params.includeOtherAirlines) {
+    for (const pt of matrix.providerTrips || []) {
+      const dest = pt.route.destination;
+      if (excludeSet.has(dest) || originSet.has(dest)) continue;
+      if (includeSet.size > 0) {
+        if (!includeSet.has(dest) && !includeSet.has(pt.route.countryCode)) continue;
+      } else if (!matchesDestinationPreset(pt.route, params.preset)) {
+        continue;
+      }
+      if (pt.outbound.day < effStart || pt.outbound.day > effEnd) continue;
+      if (pt.inbound.day < effStart || pt.inbound.day > effEnd) continue;
+      const nights = diffDaysIso(pt.outbound.day, pt.inbound.day);
+      if (nights < minNights || nights > maxNights) continue;
+      if (!params.allowOpenJaw && pt.outbound.origin !== pt.inbound.destination) continue;
+      if (outWeekSet && !outWeekSet.has(weekdayMon0(pt.outbound.day))) continue;
+      if (inWeekSet && !inWeekSet.has(weekdayMon0(pt.inbound.day))) continue;
+      if (
+        params.avoidRedeye &&
+        (timeMinutesFromDateTime(pt.outbound.departureTime) < 390 ||
+          timeMinutesFromDateTime(pt.inbound.departureTime) < 390)
+      ) {
+        continue;
+      }
+      if (diffHoursWallDateTime(pt.outbound.arrivalTime, pt.inbound.departureTime) <= 3) continue;
+      if (params.maxPrice !== null && pt.totalPrice > params.maxPrice) continue;
+
+      consider(
+        scoreTrip(pt.outbound, pt.inbound, pt.route, publicHolidays, {
+          freeDepartureAfter: params.freeDepartureAfter,
+          freeArrivalBefore: params.freeArrivalBefore,
+          weights,
+          totalPriceOverride: pt.totalPrice,
+          source: "kiwi",
+          providerBookingUrl: pt.providerBookingUrl,
+        })
+      );
+    }
+  }
+
+  // Compute airline counts across all matching trips BEFORE applying selectedAirlines filter
+  const airlineCounts: Record<string, { label: string; count: number; badgeClass: string }> = {};
+  const preFiltered = Array.from(deduped.values());
+  for (const trip of preFiltered) {
+    const key = getTripAirlineFilterKey(trip);
+    if (!airlineCounts[key]) {
+      if (key === "mixed") {
+        airlineCounts[key] = {
+          label: "Mixed Airlines",
+          count: 0,
+          badgeClass: "bg-violet-100 text-violet-800 border-violet-200",
+        };
+      } else {
+        const g = getAirlineGroup(trip.outboundCarrierCode, trip.outboundCarrierName);
+        airlineCounts[key] = { label: g.label, count: 0, badgeClass: g.badgeClass };
+      }
+    }
+    airlineCounts[key].count += 1;
+  }
+
+  const airlineFiltered =
+    selectedAirlines.size === 0
+      ? preFiltered
+      : preFiltered.filter((t) => selectedAirlines.has(getTripAirlineFilterKey(t)));
+
+  const sortedAll = sortTrips(airlineFiltered, params.sortBy);
   const byDestination: Record<string, ScoredTrip[]> = {};
   for (const trip of sortedAll) {
     (byDestination[trip.outbound.destination] ||= []).push(trip);
@@ -442,6 +668,7 @@ export function buildTripsFromMatrix(
     allTrips: sortedAll,
     displayedTrips,
     byDestination,
+    airlineCounts,
   };
 }
 
@@ -453,6 +680,8 @@ export function serializeParamsToQuery(params: SearchFilterParams): string {
   sp.set("nmin", String(params.minNights));
   sp.set("nmax", String(params.maxNights));
   if (!params.allowOpenJaw) sp.set("oj", "0");
+  if (!params.includeOtherAirlines) sp.set("oa", "0");
+  if (params.selectedAirlines.length > 0) sp.set("al", params.selectedAirlines.join(","));
   if (params.holidayCountry) sp.set("hc", params.holidayCountry);
   if (params.currency !== "EUR") sp.set("cur", params.currency);
   if (params.preset !== "all") sp.set("p", params.preset);
@@ -484,6 +713,12 @@ export function parseParamsFromQuery(
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean);
 
+  const lowerList = (key: string) =>
+    (sp.get(key) || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
   const numList = (key: string) =>
     (sp.get(key) || "")
       .split(",")
@@ -502,6 +737,8 @@ export function parseParamsFromQuery(
     minNights: sp.get("nmin") ? Number(sp.get("nmin")) : defaults.minNights,
     maxNights: sp.get("nmax") ? Number(sp.get("nmax")) : defaults.maxNights,
     allowOpenJaw: sp.get("oj") !== "0",
+    includeOtherAirlines: sp.get("oa") !== "0",
+    selectedAirlines: sp.get("al") ? lowerList("al") : defaults.selectedAirlines,
     holidayCountry: (sp.get("hc") || defaults.holidayCountry).toUpperCase(),
     currency: (sp.get("cur") || defaults.currency).toUpperCase(),
     preset: (sp.get("p") as DestinationPreset) || defaults.preset,
@@ -522,5 +759,4 @@ export function parseParamsFromQuery(
   };
 }
 
-// Keep unused export clean if ever needed
 export { formatWallDateTime };

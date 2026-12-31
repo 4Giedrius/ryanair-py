@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-Fast, timezone-accurate Ryanair flight optimizer.
+Fast, timezone-accurate multi-airline flight optimizer.
 
-Uses Ryanair's live route catalog and monthly `cheapestPerDay` endpoints to fetch
-an entire month of outbound + inbound fares (with exact departure AND arrival local
-timestamps) in a single HTTP request per route-month, then exhaustively pairs and
-scores every valid round-trip and open-jaw itinerary across:
+Combines:
+  1. Ryanair direct public route catalog + monthly `cheapestPerDay` calendar
+     (full outbound + inbound local timestamps in 1 call per route-month).
+  2. Kiwi.com public GraphQL endpoint (`api.skypicker.com/umbrella/v2/graphql`)
+     for direct flights across Wizz Air, airBaltic, Norwegian, easyJet, Vueling,
+     Transavia, SAS, Finnair, Swiss, Austrian, Turkish, mixed-airline trips, etc.
+
+Exhaustively pairs and scores every valid round-trip and open-jaw itinerary across:
   - Total price & price per usable destination day
   - Exact leave days required (home-airport local times + dynamic public holidays)
   - Timing quality (waking hours on the ground + red-eye / overnight penalties)
@@ -23,7 +27,9 @@ import threading
 import time as time_module
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+import requests
 
 try:
     import holidays as holidays_lib
@@ -37,6 +43,11 @@ logger = logging.getLogger("flight_finder")
 WARM_COUNTRIES: Set[str] = {
     "ES", "PT", "IT", "GR", "CY", "MT", "HR", "ME", "AL", "BG", "MA", "TR", "JO", "IL",
 }
+EUROPEAN_SEARCH_COUNTRIES: List[str] = [
+    "ES", "IT", "GB", "DE", "FR", "NL", "NO", "SE", "DK", "PL",
+    "GR", "PT", "CY", "AT", "CH", "BE", "IE", "LV", "EE", "FI",
+    "HR", "BG", "CZ", "HU", "RO", "MT", "TR", "GE", "AL", "ME",
+]
 SOUTHERN_FRANCE_AIRPORTS: Set[str] = {
     "NCE", "MRS", "TLS", "MPL", "CCF", "PGF", "BIA", "AJA", "BZR", "FNI",
 }
@@ -52,7 +63,29 @@ CITY_BREAK_AIRPORTS: Set[str] = {
     "WMI", "WRO", "BER", "CGN", "HHN", "NRN", "NUE", "DUB", "STN", "LTN", "MAN",
     "EDI", "BRS", "LPL", "BHX", "BVA", "CRL", "EIN", "CPH", "BLL", "ARN", "OSL",
     "TRF", "GOT", "HEL", "ATH", "MLA", "SOF", "OTP", "ZAG", "DBV", "SPU", "ZAD",
-    "TIA", "TGD", "RIX", "TLL",
+    "TIA", "TGD", "RIX", "TLL", "AMS", "CDG", "ZRH", "GVA", "BRU", "IST", "DTM",
+    "NCE", "KUT",
+}
+
+AIRLINE_ALIASES: Dict[str, Set[str]] = {
+    "ryanair": {"FR", "RK", "RR", "LW"},
+    "wizz": {"W6", "W4", "W9"},
+    "wizzair": {"W6", "W4", "W9"},
+    "airbaltic": {"BT"},
+    "norwegian": {"DY", "D8"},
+    "easyjet": {"U2", "EC", "DS"},
+    "vueling": {"VY"},
+    "transavia": {"HV", "TO"},
+    "sas": {"SK"},
+    "lot": {"LO"},
+    "finnair": {"AY"},
+    "eurowings": {"EW"},
+    "turkish": {"TK"},
+    "pegasus": {"PC"},
+    "swiss": {"LX"},
+    "austrian": {"OS"},
+    "brussels": {"SN"},
+    "lufthansa": {"LH"},
 }
 
 WEIGHT_PRESETS: Dict[str, Tuple[float, float, float]] = {
@@ -61,6 +94,66 @@ WEIGHT_PRESETS: Dict[str, Tuple[float, float, float]] = {
     "leave": (0.22, 0.58, 0.20),
     "timing": (0.22, 0.23, 0.55),
 }
+
+KIWI_GRAPHQL_URL = (
+    "https://api.skypicker.com/umbrella/v2/graphql?featureName=SearchReturnItinerariesQuery"
+)
+KIWI_RETURN_QUERY = """
+query SearchReturnItinerariesQuery($search: SearchReturnInput!, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+  returnItineraries(search: $search, filter: $filter, options: $options) {
+    __typename
+    ... on AppError { error: message }
+    ... on Itineraries {
+      itineraries {
+        ... on ItineraryReturn {
+          price { amount }
+          bookingOptions {
+            edges {
+              node {
+                bookingUrl
+              }
+            }
+          }
+          outbound {
+            sectorSegments {
+              segment {
+                code
+                carrier { code name }
+                source {
+                  station { code name city { name country { code name } } }
+                  localTime
+                }
+                destination {
+                  station { code name city { name country { code name } } }
+                  localTime
+                }
+              }
+            }
+          }
+          inbound {
+            sectorSegments {
+              segment {
+                code
+                carrier { code name }
+                source {
+                  station { code name }
+                  localTime
+                }
+                destination {
+                  station { code name }
+                  localTime
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+ProviderRoundTrip = Tuple[DailyFare, DailyFare, RouteInfo, float, str]
 
 
 @dataclass(frozen=True)
@@ -78,6 +171,25 @@ class HolidayOpportunity:
 
 def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, value))
+
+
+def expand_airline_codes(airlines: Optional[Sequence[str]]) -> Optional[Set[str]]:
+    """Expand friendly names/aliases (e.g. 'wizzair', 'airbaltic') to IATA carrier codes."""
+    if not airlines:
+        return None
+    expanded: Set[str] = set()
+    for raw in airlines:
+        token = raw.strip()
+        if not token:
+            continue
+        low = token.lower()
+        if low in AIRLINE_ALIASES:
+            expanded.update(AIRLINE_ALIASES[low])
+        elif low == "mixed":
+            expanded.add("MIXED")
+        else:
+            expanded.add(token.upper())
+    return expanded or None
 
 
 def get_public_holidays(
@@ -165,11 +277,6 @@ def calculate_timing_metrics(
     """
     Return (total_away_hours, destination_hours, usable_dest_hours,
             usable_dest_days, timing_score).
-
-    Each difference uses timestamps in the same local timezone:
-      - total_away_hours: inbound.arrival (home) - outbound.departure (home)
-      - destination_hours: inbound.departure (dest) - outbound.arrival (dest)
-      - usable_dest_hours: overlap of [out_arr + 1h, in_dep - 2h] with 08:00-22:00
     """
     total_away_hours = max(
         0.0, (inbound.arrival_time - outbound.departure_time).total_seconds() / 3600.0
@@ -204,7 +311,6 @@ def calculate_timing_metrics(
     in_dep_t = inbound.departure_time.time()
     in_arr_t = inbound.arrival_time.time()
 
-    # Penalties for harsh departures/arrivals
     if out_dep_t < time(6, 0):
         score -= 18.0
     elif out_dep_t < time(6, 45):
@@ -221,7 +327,6 @@ def calculate_timing_metrics(
     if time(0, 30) <= in_arr_t < time(4, 30):
         score -= 12.0
 
-    # Bonuses for worker-friendly weekend flight times
     if outbound.departure_time.weekday() < 5 and time(17, 30) <= out_dep_t <= time(21, 30):
         score += 8.0
     if inbound.arrival_time.weekday() == 6 and time(15, 0) <= in_arr_t <= time(22, 30):
@@ -258,6 +363,71 @@ def build_ryanair_booking_urls(outbound: DailyFare, inbound: DailyFare) -> List[
     ]
 
 
+def _normalize_kiwi_url(raw_url: Optional[str]) -> Optional[str]:
+    if not raw_url:
+        return None
+    if raw_url.startswith("http://") or raw_url.startswith("https://"):
+        return raw_url
+    return f"https://www.kiwi.com{raw_url if raw_url.startswith('/') else '/' + raw_url}"
+
+
+def build_booking_links(
+    outbound: DailyFare,
+    inbound: DailyFare,
+    provider_booking_url: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """Build labeled (label, url) booking links, preferring direct airline sites."""
+    out_c = (outbound.carrier_code or "FR").upper()
+    in_c = (inbound.carrier_code or "FR").upper()
+    kiwi_url = _normalize_kiwi_url(provider_booking_url)
+    same_origin = outbound.origin == inbound.destination
+
+    if out_c in AIRLINE_ALIASES["ryanair"] and in_c in AIRLINE_ALIASES["ryanair"]:
+        urls = build_ryanair_booking_urls(outbound, inbound)
+        if len(urls) == 1:
+            return [("Book on Ryanair", urls[0])]
+        return [("Book Out (Ryanair)", urls[0]), ("Book Back (Ryanair)", urls[1])]
+
+    links: List[Tuple[str, str]] = []
+    if same_origin:
+        if out_c in AIRLINE_ALIASES["wizz"] and in_c in AIRLINE_ALIASES["wizz"]:
+            links.append((
+                "Book on Wizz Air",
+                f"https://wizzair.com/en-gb/booking/select-flight/"
+                f"{outbound.origin}/{outbound.destination}/"
+                f"{outbound.day.isoformat()}/{inbound.day.isoformat()}/1/0/0/null",
+            ))
+        elif out_c == "BT" and in_c == "BT":
+            links.append((
+                "Book on airBaltic",
+                f"https://www.airbaltic.com/en/book-flight?"
+                f"originCode={outbound.origin}&destinCode={outbound.destination}"
+                f"&departureDate={outbound.day.isoformat()}&returnDate={inbound.day.isoformat()}"
+                f"&tripType=roundtrip&numAdt=1",
+            ))
+        elif out_c in AIRLINE_ALIASES["norwegian"] and in_c in AIRLINE_ALIASES["norwegian"]:
+            links.append((
+                "Book on Norwegian",
+                f"https://www.norwegian.com/en/ipc/availability/avaday?"
+                f"D_City={outbound.origin}&A_City={outbound.destination}"
+                f"&D_Day={outbound.day.day:02d}&D_Month={outbound.day.strftime('%Y%m')}"
+                f"&R_Day={inbound.day.day:02d}&R_Month={inbound.day.strftime('%Y%m')}"
+                f"&TripType=2&AdultCount=1",
+            ))
+        elif out_c in AIRLINE_ALIASES["easyjet"] and in_c in AIRLINE_ALIASES["easyjet"]:
+            links.append((
+                "Book on easyJet",
+                f"https://www.easyjet.com/en/buy/flights?"
+                f"dep={outbound.origin}&dest={outbound.destination}"
+                f"&dd={outbound.day.isoformat()}&rd={inbound.day.isoformat()}&apax=1",
+            ))
+
+    if kiwi_url:
+        label = "View on Kiwi" if links else "Book on Kiwi"
+        links.append((label, kiwi_url))
+    return links
+
+
 def score_trip(
     outbound: DailyFare,
     inbound: DailyFare,
@@ -266,10 +436,20 @@ def score_trip(
     free_departure_after: Optional[time] = time(17, 0),
     free_arrival_before: Optional[time] = time(9, 0),
     weights: Tuple[float, float, float] = WEIGHT_PRESETS["balanced"],
+    total_price_override: Optional[float] = None,
+    source: str = "ryanair",
+    provider_booking_url: Optional[str] = None,
 ) -> ScoredTrip:
     nights = (inbound.day - outbound.day).days
-    total_price = round(outbound.price + inbound.price, 2)
+    if total_price_override is not None:
+        total_price = round(float(total_price_override), 2)
+    else:
+        total_price = round(float((outbound.price or 0.0) + (inbound.price or 0.0)), 2)
+
     is_open_jaw = outbound.origin != inbound.destination
+    out_c = (outbound.carrier_code or "FR").upper()
+    in_c = (inbound.carrier_code or "FR").upper()
+    is_mixed_airline = out_c != in_c
 
     leave_days, holidays_used, day_breakdown = calculate_leave_days(
         outbound.departure_time,
@@ -305,6 +485,9 @@ def score_trip(
         w_price * price_score + w_leave * leave_score + w_timing * timing_score, 1
     )
 
+    booking_links = build_booking_links(outbound, inbound, provider_booking_url)
+    booking_urls = [url for _, url in booking_links]
+
     return ScoredTrip(
         outbound=outbound,
         inbound=inbound,
@@ -329,7 +512,14 @@ def score_trip(
         leave_score=leave_score,
         timing_score=timing_score,
         overall_score=overall_score,
-        booking_urls=build_ryanair_booking_urls(outbound, inbound),
+        booking_urls=booking_urls,
+        outbound_carrier_code=out_c,
+        outbound_carrier_name=outbound.carrier_name or out_c,
+        inbound_carrier_code=in_c,
+        inbound_carrier_name=inbound.carrier_name or in_c,
+        is_mixed_airline=is_mixed_airline,
+        source=source,
+        booking_links=booking_links,
     )
 
 
@@ -338,11 +528,7 @@ def find_holiday_opportunities(
     end_date: date,
     public_holidays: Dict[date, str],
 ) -> List[HolidayOpportunity]:
-    """
-    Identify optimal long-weekend windows for weekday public holidays in [start_date, end_date].
-    Properly handles Monday (Fri before -> Mon), Tuesday (bridge Mon), Wednesday,
-    Thursday (bridge Fri), Friday (Thu eve -> Sun), and adjacent clusters (e.g. Dec 25-26).
-    """
+    """Identify optimal long-weekend windows for weekday public holidays in [start_date, end_date]."""
     weekday_holidays = sorted(
         (d, name)
         for d, name in public_holidays.items()
@@ -351,7 +537,6 @@ def find_holiday_opportunities(
     if not weekday_holidays:
         return []
 
-    # Cluster holidays separated by at most 2 calendar days (e.g., Dec 25 + Dec 26)
     clusters: List[List[Tuple[date, str]]] = []
     for item in weekday_holidays:
         if clusters and (item[0] - clusters[-1][-1][0]).days <= 2:
@@ -369,27 +554,25 @@ def find_holiday_opportunities(
         candidates: List[Tuple[date, date, str]] = []
 
         if len(cluster) > 1:
-            # Extend cluster to enclosing weekend(s)
             win_start = first_h - timedelta(days=first_h.weekday())
-            win_start = min(first_h, win_start - timedelta(days=2))  # previous Sat
-            win_end = last_h + timedelta(days=(6 - last_h.weekday()))  # following Sun
+            win_start = min(first_h, win_start - timedelta(days=2))
+            win_end = last_h + timedelta(days=(6 - last_h.weekday()))
             candidates.append((win_start, win_end, "Multi-holiday break"))
-            # Tighter option starting at previous Friday evening
             fri_before = first_h - timedelta(days=(first_h.weekday() - 4) % 7 or 7)
             if first_h.weekday() <= 2:
                 candidates.append((fri_before, win_end, "Fri eve to Sun"))
         else:
             wd = first_h.weekday()
-            if wd == 0:  # Monday holiday
+            if wd == 0:
                 candidates.append((first_h - timedelta(days=3), first_h, "3-day weekend (Fri eve -> Mon)"))
                 candidates.append((first_h - timedelta(days=4), first_h, "4-day break (take Thu off)"))
-            elif wd == 1:  # Tuesday holiday
+            elif wd == 1:
                 candidates.append((first_h - timedelta(days=4), first_h, "4-day weekend (bridge Mon)"))
-            elif wd == 2:  # Wednesday holiday
+            elif wd == 2:
                 candidates.append((first_h - timedelta(days=5), first_h, "5-day break (take Mon-Tue off)"))
-            elif wd == 3:  # Thursday holiday
+            elif wd == 3:
                 candidates.append((first_h, first_h + timedelta(days=3), "4-day weekend (bridge Fri)"))
-            elif wd == 4:  # Friday holiday
+            elif wd == 4:
                 candidates.append((first_h - timedelta(days=1), first_h + timedelta(days=2), "3-day weekend (Thu eve -> Sun)"))
 
         for w_start, w_end, note in candidates:
@@ -399,7 +582,6 @@ def find_holiday_opportunities(
                 continue
             seen_windows.add((w_start, w_end))
 
-            # Assume evening departure (18:00) on Friday/Thursday if noted, else morning
             dep_hour = 18 if ("eve" in note or w_start.weekday() == 4) else 10
             leave_days, _, _ = calculate_leave_days(
                 datetime.combine(w_start, time(dep_hour, 0)),
@@ -423,9 +605,7 @@ def find_holiday_opportunities(
                 )
             )
 
-    opportunities.sort(
-        key=lambda o: (o.leave_days, -o.total_days, o.start_date)
-    )
+    opportunities.sort(key=lambda o: (o.leave_days, -o.total_days, o.start_date))
     return opportunities
 
 
@@ -456,6 +636,201 @@ def iter_months_in_range(start_date: date, end_date: date) -> List[date]:
         else:
             cur = date(cur.year, cur.month + 1, 1)
     return months
+
+
+def parse_kiwi_itineraries(
+    payload: dict, currency: str
+) -> List[ProviderRoundTrip]:
+    """Parse Kiwi GraphQL `returnItineraries` response into direct round-trip tuples."""
+    data = (payload or {}).get("data") or {}
+    ri = data.get("returnItineraries") or {}
+    if ri.get("__typename") != "Itineraries":
+        return []
+
+    parsed: List[ProviderRoundTrip] = []
+    for item in ri.get("itineraries") or []:
+        out_segs = (item.get("outbound") or {}).get("sectorSegments") or []
+        in_segs = (item.get("inbound") or {}).get("sectorSegments") or []
+        if len(out_segs) != 1 or len(in_segs) != 1:
+            continue
+
+        out_seg = out_segs[0].get("segment") or {}
+        in_seg = in_segs[0].get("segment") or {}
+        price_raw = (item.get("price") or {}).get("amount")
+        if price_raw is None:
+            continue
+        try:
+            total_price = float(price_raw)
+        except (TypeError, ValueError):
+            continue
+
+        out_src = out_seg.get("source") or {}
+        out_dst = out_seg.get("destination") or {}
+        in_src = in_seg.get("source") or {}
+        in_dst = in_seg.get("destination") or {}
+
+        out_src_st = out_src.get("station") or {}
+        out_dst_st = out_dst.get("station") or {}
+        in_src_st = in_src.get("station") or {}
+        in_dst_st = in_dst.get("station") or {}
+
+        if not (
+            out_src_st.get("code")
+            and out_dst_st.get("code")
+            and in_src_st.get("code")
+            and in_dst_st.get("code")
+            and out_src.get("localTime")
+            and out_dst.get("localTime")
+            and in_src.get("localTime")
+            and in_dst.get("localTime")
+        ):
+            continue
+
+        out_carrier = out_seg.get("carrier") or {}
+        in_carrier = in_seg.get("carrier") or {}
+        out_c_code = (out_carrier.get("code") or "").upper()
+        in_c_code = (in_carrier.get("code") or "").upper()
+
+        out_dep_dt = datetime.fromisoformat(out_src["localTime"][:19])
+        out_arr_dt = datetime.fromisoformat(out_dst["localTime"][:19])
+        in_dep_dt = datetime.fromisoformat(in_src["localTime"][:19])
+        in_arr_dt = datetime.fromisoformat(in_dst["localTime"][:19])
+
+        out_flight_no = (
+            f"{out_c_code} {out_seg['code']}" if out_seg.get("code") else None
+        )
+        in_flight_no = (
+            f"{in_c_code} {in_seg['code']}" if in_seg.get("code") else None
+        )
+
+        outbound = DailyFare(
+            origin=out_src_st["code"].upper(),
+            destination=out_dst_st["code"].upper(),
+            day=out_dep_dt.date(),
+            departure_time=out_dep_dt,
+            arrival_time=out_arr_dt,
+            price=None,
+            currency=currency.upper(),
+            carrier_code=out_c_code,
+            carrier_name=out_carrier.get("name") or out_c_code,
+            flight_number=out_flight_no,
+        )
+        inbound = DailyFare(
+            origin=in_src_st["code"].upper(),
+            destination=in_dst_st["code"].upper(),
+            day=in_dep_dt.date(),
+            departure_time=in_dep_dt,
+            arrival_time=in_arr_dt,
+            price=None,
+            currency=currency.upper(),
+            carrier_code=in_c_code,
+            carrier_name=in_carrier.get("name") or in_c_code,
+            flight_number=in_flight_no,
+        )
+
+        city = out_dst_st.get("city") or {}
+        country = city.get("country") or {}
+        route = RouteInfo(
+            origin=outbound.origin,
+            destination=outbound.destination,
+            destination_name=out_dst_st.get("name") or outbound.destination,
+            city_name=city.get("name") or out_dst_st.get("name") or outbound.destination,
+            country_code=(country.get("code") or "").upper(),
+            country_name=country.get("name") or "",
+        )
+
+        edges = (item.get("bookingOptions") or {}).get("edges") or []
+        booking_url = (
+            (edges[0].get("node") or {}).get("bookingUrl") if edges else ""
+        ) or ""
+
+        parsed.append((outbound, inbound, route, total_price, booking_url))
+
+    return parsed
+
+
+class KiwiMultiAirlineClient:
+    """Queries Kiwi.com's public CORS-enabled GraphQL API for non-Ryanair direct flights."""
+
+    def __init__(self, timeout: float = 15.0):
+        self.timeout = timeout
+        self._local = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": "Mozilla/5.0",
+                "Content-Type": "application/json",
+            })
+            self._local.session = sess
+        return sess
+
+    def search_country(
+        self,
+        origins: Sequence[str],
+        country_code: str,
+        start_date: date,
+        end_date: date,
+        min_nights: int,
+        max_nights: int,
+        currency: str = "EUR",
+        exclude_carriers: Optional[Sequence[str]] = None,
+        limit: int = 50,
+    ) -> List[ProviderRoundTrip]:
+        flt: dict = {
+            "maxStopsCount": 0,
+            "allowReturnFromDifferentCity": False,
+            "allowChangeInboundDestination": True,
+            "allowChangeInboundSource": False,
+            "limit": limit,
+        }
+        if exclude_carriers:
+            flt["excludeCarriers"] = [c.upper() for c in exclude_carriers]
+
+        variables = {
+            "search": {
+                "itinerary": {
+                    "source": {"ids": [f"Station:airport:{o.upper()}" for o in origins]},
+                    "destination": {"ids": [f"Country:{country_code.upper()}"]},
+                    "outboundDepartureDate": {
+                        "start": f"{start_date.isoformat()}T00:00:00",
+                        "end": f"{end_date.isoformat()}T23:59:59",
+                    },
+                    "inboundDepartureDate": {
+                        "start": f"{start_date.isoformat()}T00:00:00",
+                        "end": f"{end_date.isoformat()}T23:59:59",
+                    },
+                    "nightsCount": {
+                        "start": max(0, int(min_nights)),
+                        "end": max(int(min_nights), int(max_nights)),
+                    },
+                },
+                "passengers": {"adults": 1},
+                "cabinClass": {"cabinClass": "ECONOMY", "applyMixedClasses": False},
+            },
+            "filter": flt,
+            "options": {
+                "currency": currency.lower(),
+                "locale": "en",
+                "partner": "skypicker",
+                "sortBy": "PRICE",
+                "sortOrder": "ASCENDING",
+            },
+        }
+
+        sess = self._get_session()
+        resp = sess.post(
+            KIWI_GRAPHQL_URL,
+            json={"query": KIWI_RETURN_QUERY, "variables": variables},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("errors"):
+            raise RuntimeError(f"Kiwi GraphQL error for {country_code}: {payload['errors'][0]}")
+        return parse_kiwi_itineraries(payload, currency)
 
 
 class _SQLiteFareCache:
@@ -523,6 +898,9 @@ class _SQLiteFareCache:
             "arrival_time": fare.arrival_time.isoformat(),
             "price": fare.price,
             "currency": fare.currency,
+            "carrier_code": fare.carrier_code,
+            "carrier_name": fare.carrier_name,
+            "flight_number": fare.flight_number,
         }
 
     @staticmethod
@@ -533,8 +911,11 @@ class _SQLiteFareCache:
             day=date.fromisoformat(item["day"]),
             departure_time=datetime.fromisoformat(item["departure_time"]),
             arrival_time=datetime.fromisoformat(item["arrival_time"]),
-            price=float(item["price"]),
+            price=float(item["price"]) if item["price"] is not None else None,
             currency=item["currency"],
+            carrier_code=item.get("carrier_code", "FR"),
+            carrier_name=item.get("carrier_name", "Ryanair"),
+            flight_number=item.get("flight_number"),
         )
 
 
@@ -543,12 +924,19 @@ class FlightFinder:
         self,
         currency: str = "EUR",
         api: Optional[Ryanair] = None,
+        kiwi_client: Optional[KiwiMultiAirlineClient] = None,
         cache_path: Optional[str] = None,
         cache_ttl_seconds: int = 1800,
         max_workers: int = 10,
     ):
         self.currency = currency.upper()
         self.api = api if api is not None else Ryanair(currency=self.currency)
+        # Keep unit tests passing api=Mock() offline unless kiwi_client is explicitly passed
+        self.kiwi_client = (
+            kiwi_client
+            if kiwi_client is not None
+            else (KiwiMultiAirlineClient() if api is None else None)
+        )
         self.max_workers = max_workers
         self._mem_cache: Dict[str, Tuple[List[DailyFare], List[DailyFare]]] = {}
         self._cache_lock = threading.Lock()
@@ -583,6 +971,17 @@ class FlightFinder:
             self._db_cache.set(key, result)
         return result
 
+    @staticmethod
+    def _trip_matches_airlines(trip: ScoredTrip, allowed: Optional[Set[str]]) -> bool:
+        if not allowed:
+            return True
+        if "MIXED" in allowed and trip.is_mixed_airline:
+            return True
+        return (
+            trip.outbound_carrier_code in allowed
+            and trip.inbound_carrier_code in allowed
+        )
+
     def search(
         self,
         origins: Sequence[str],
@@ -597,14 +996,16 @@ class FlightFinder:
         holiday_country: str = "LT",
         max_price: Optional[float] = None,
         max_leave_days: Optional[int] = None,
-        outbound_weekdays: Optional[Set[int]] = None,  # 0=Mon..6=Sun
-        inbound_weekdays: Optional[Set[int]] = None,   # 0=Mon..6=Sun
+        outbound_weekdays: Optional[Set[int]] = None,
+        inbound_weekdays: Optional[Set[int]] = None,
         avoid_redeye: bool = False,
         free_departure_after: Optional[time] = time(17, 0),
         free_arrival_before: Optional[time] = time(9, 0),
         weights_preset: str = "balanced",
         sort_by: str = "overall",
         best_per_destination: bool = False,
+        include_other_airlines: bool = True,
+        airlines: Optional[Sequence[str]] = None,
     ) -> Tuple[List[ScoredTrip], List[HolidayOpportunity]]:
         norm_origins = list(dict.fromkeys(o.strip().upper() for o in origins if o.strip()))
         if not norm_origins:
@@ -616,72 +1017,156 @@ class FlightFinder:
             else None
         )
         exclude_set = {d.strip().upper() for d in (exclude_destinations or []) if d.strip()}
+        allowed_carriers = expand_airline_codes(airlines)
 
-        # 1. Fetch active routes per origin concurrently
-        routes_by_origin: Dict[str, List[RouteInfo]] = {}
-        route_meta: Dict[str, RouteInfo] = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
-            future_map = {ex.submit(self.api.get_routes, orig): orig for orig in norm_origins}
-            for fut in concurrent.futures.as_completed(future_map):
-                orig = future_map[fut]
-                try:
-                    routes = fut.result()
-                except Exception as exc:
-                    logger.warning("Failed to fetch routes from %s: %s", orig, exc)
-                    routes = []
-                filtered: List[RouteInfo] = []
-                for r in routes:
-                    if r.destination in exclude_set or r.destination in norm_origins:
-                        continue
-                    if dest_filter is not None:
-                        if r.destination not in dest_filter and r.country_code not in dest_filter:
-                            continue
-                    elif not matches_destination_preset(r, preset):
-                        continue
-                    filtered.append(r)
-                    route_meta.setdefault(r.destination, r)
-                routes_by_origin[orig] = filtered
+        want_ryanair = allowed_carriers is None or bool(
+            allowed_carriers & AIRLINE_ALIASES["ryanair"]
+        )
+        want_other = (
+            include_other_airlines
+            and self.kiwi_client is not None
+            and (
+                allowed_carriers is None
+                or "MIXED" in allowed_carriers
+                or bool(allowed_carriers - AIRLINE_ALIASES["ryanair"])
+            )
+        )
 
-        # 2. Fetch monthly roundTrip cheapestPerDay fares concurrently
-        months = iter_months_in_range(start_date, end_date)
-        fetch_tasks = [
-            (orig, r.destination, m)
-            for orig, routes in routes_by_origin.items()
-            for r in routes
-            for m in months
-        ]
+        # Target countries for Kiwi fan-out
+        kiwi_countries: List[str] = []
+        if want_other:
+            if dest_filter is not None:
+                explicit_cc = sorted(c for c in dest_filter if len(c) == 2)
+                kiwi_countries = explicit_cc if explicit_cc else EUROPEAN_SEARCH_COUNTRIES
+            elif preset == "warm":
+                kiwi_countries = sorted(WARM_COUNTRIES | {"FR"})
+            else:
+                kiwi_countries = EUROPEAN_SEARCH_COUNTRIES
 
         outbound_by_dest: Dict[str, List[DailyFare]] = {}
         inbound_by_dest: Dict[str, List[DailyFare]] = {}
+        route_meta: Dict[str, RouteInfo] = {}
+        kiwi_trips_raw: List[ProviderRoundTrip] = []
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
-            future_map = {
-                ex.submit(self._get_cached_month, orig, dest, m): (orig, dest, m)
-                for orig, dest, m in fetch_tasks
-            }
-            for fut in concurrent.futures.as_completed(future_map):
-                orig, dest, m = future_map[fut]
-                try:
-                    out_fares, in_fares = fut.result()
-                except Exception as exc:
-                    logger.warning("Failed fares %s-%s %s: %s", orig, dest, m, exc)
-                    continue
-                if out_fares:
-                    outbound_by_dest.setdefault(dest, []).extend(
-                        f for f in out_fares if start_date <= f.day <= end_date
-                    )
-                if in_fares:
-                    inbound_by_dest.setdefault(dest, []).extend(
-                        f for f in in_fares if start_date <= f.day <= end_date
-                    )
+        def _fetch_ryanair() -> None:
+            routes_by_origin: Dict[str, List[RouteInfo]] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                future_map = {
+                    ex.submit(self.api.get_routes, orig): orig for orig in norm_origins
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    orig = future_map[fut]
+                    try:
+                        routes = fut.result()
+                    except Exception as exc:
+                        logger.warning("Failed to fetch routes from %s: %s", orig, exc)
+                        routes = []
+                    filtered: List[RouteInfo] = []
+                    for r in routes:
+                        if r.destination in exclude_set or r.destination in norm_origins:
+                            continue
+                        if dest_filter is not None:
+                            if r.destination not in dest_filter and r.country_code not in dest_filter:
+                                continue
+                        elif not matches_destination_preset(r, preset):
+                            continue
+                        filtered.append(r)
+                        route_meta.setdefault(r.destination, r)
+                    routes_by_origin[orig] = filtered
 
-        # 3. Load public holidays dynamically
+            months = iter_months_in_range(start_date, end_date)
+            fetch_tasks = [
+                (orig, r.destination, m)
+                for orig, routes in routes_by_origin.items()
+                for r in routes
+                for m in months
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+                future_map = {
+                    ex.submit(self._get_cached_month, orig, dest, m): (orig, dest, m)
+                    for orig, dest, m in fetch_tasks
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    orig, dest, m = future_map[fut]
+                    try:
+                        out_fares, in_fares = fut.result()
+                    except Exception as exc:
+                        logger.warning("Failed fares %s-%s %s: %s", orig, dest, m, exc)
+                        continue
+                    if out_fares:
+                        outbound_by_dest.setdefault(dest, []).extend(
+                            f for f in out_fares if start_date <= f.day <= end_date
+                        )
+                    if in_fares:
+                        inbound_by_dest.setdefault(dest, []).extend(
+                            f for f in in_fares if start_date <= f.day <= end_date
+                        )
+
+        def _fetch_kiwi() -> None:
+            if not self.kiwi_client:
+                return
+            exclude_fr = ["FR"] if want_ryanair else None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, self.max_workers)) as ex:
+                future_map = {
+                    ex.submit(
+                        self.kiwi_client.search_country,
+                        norm_origins,
+                        cc,
+                        start_date,
+                        end_date,
+                        min_nights,
+                        max_nights,
+                        self.currency,
+                        exclude_fr,
+                        50,
+                    ): cc
+                    for cc in kiwi_countries
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    cc = future_map[fut]
+                    try:
+                        kiwi_trips_raw.extend(fut.result())
+                    except Exception as exc:
+                        logger.warning("Kiwi search failed for %s: %s", cc, exc)
+
+        # 1. Run Ryanair and Kiwi fetches in parallel
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as top_ex:
+            tasks = []
+            if want_ryanair:
+                tasks.append(top_ex.submit(_fetch_ryanair))
+            if want_other:
+                tasks.append(top_ex.submit(_fetch_kiwi))
+            for t in tasks:
+                t.result()
+
+        # 2. Load public holidays dynamically
         public_holidays = get_public_holidays(holiday_country, start_date, end_date)
         opportunities = find_holiday_opportunities(start_date, end_date, public_holidays)
         weights = WEIGHT_PRESETS.get(weights_preset, WEIGHT_PRESETS["balanced"])
 
-        # 4. Exhaustively pair every outbound leg with every valid inbound leg
-        trips: List[ScoredTrip] = []
+        deduped_trips: Dict[Tuple, ScoredTrip] = {}
+
+        def _consider_trip(scored: ScoredTrip) -> None:
+            if max_price is not None and scored.total_price > max_price:
+                return
+            if max_leave_days is not None and scored.leave_days > max_leave_days:
+                return
+            if not self._trip_matches_airlines(scored, allowed_carriers):
+                return
+            key = (
+                scored.outbound.origin,
+                scored.outbound.destination,
+                scored.outbound.departure_time,
+                scored.inbound.departure_time,
+                scored.inbound.destination,
+                scored.outbound_carrier_code,
+                scored.inbound_carrier_code,
+            )
+            existing = deduped_trips.get(key)
+            if existing is None or scored.total_price < existing.total_price:
+                deduped_trips[key] = scored
+
+        # 3a. Exhaustively pair Ryanair legs
         for dest, out_fares in outbound_by_dest.items():
             in_fares = inbound_by_dest.get(dest)
             if not in_fares:
@@ -706,34 +1191,81 @@ class FlightFinder:
                         continue
                     if in_f.departure_time <= out_f.arrival_time + timedelta(hours=3):
                         continue
-                    if max_price is not None and (out_f.price + in_f.price) > max_price:
+                    total_p = (out_f.price or 0.0) + (in_f.price or 0.0)
+                    if max_price is not None and total_p > max_price:
                         continue
 
-                    scored = score_trip(
-                        outbound=out_f,
-                        inbound=in_f,
-                        route=route,
-                        public_holidays=public_holidays,
-                        free_departure_after=free_departure_after,
-                        free_arrival_before=free_arrival_before,
-                        weights=weights,
+                    _consider_trip(
+                        score_trip(
+                            outbound=out_f,
+                            inbound=in_f,
+                            route=route,
+                            public_holidays=public_holidays,
+                            free_departure_after=free_departure_after,
+                            free_arrival_before=free_arrival_before,
+                            weights=weights,
+                            source="ryanair",
+                        )
                     )
-                    if max_leave_days is not None and scored.leave_days > max_leave_days:
-                        continue
-                    trips.append(scored)
 
-        # 5. Sort & optionally deduplicate to best trip per destination
+        # 3b. Score & merge Kiwi multi-airline round-trips
+        for out_f, in_f, route, total_price, booking_url in kiwi_trips_raw:
+            dest = route.destination
+            if dest in exclude_set or dest in norm_origins:
+                continue
+            if dest_filter is not None:
+                if dest not in dest_filter and route.country_code not in dest_filter:
+                    continue
+            elif not matches_destination_preset(route, preset):
+                continue
+            if not (start_date <= out_f.day <= end_date and start_date <= in_f.day <= end_date):
+                continue
+            nights = (in_f.day - out_f.day).days
+            if nights < min_nights or nights > max_nights:
+                continue
+            if not allow_open_jaw and out_f.origin != in_f.destination:
+                continue
+            if outbound_weekdays is not None and out_f.day.weekday() not in outbound_weekdays:
+                continue
+            if inbound_weekdays is not None and in_f.day.weekday() not in inbound_weekdays:
+                continue
+            if avoid_redeye and (
+                out_f.departure_time.time() < time(6, 30)
+                or in_f.departure_time.time() < time(6, 30)
+            ):
+                continue
+            if in_f.departure_time <= out_f.arrival_time + timedelta(hours=3):
+                continue
+            if max_price is not None and total_price > max_price:
+                continue
+
+            _consider_trip(
+                score_trip(
+                    outbound=out_f,
+                    inbound=in_f,
+                    route=route,
+                    public_holidays=public_holidays,
+                    free_departure_after=free_departure_after,
+                    free_arrival_before=free_arrival_before,
+                    weights=weights,
+                    total_price_override=total_price,
+                    source="kiwi",
+                    provider_booking_url=booking_url,
+                )
+            )
+
+        trips = list(deduped_trips.values())
         self._sort_trips(trips, sort_by)
         if best_per_destination:
             seen_dest: Set[str] = set()
-            deduped: List[ScoredTrip] = []
+            deduped_dest: List[ScoredTrip] = []
             for trip in trips:
                 dest_code = trip.outbound.destination
                 if dest_code in seen_dest:
                     continue
                 seen_dest.add(dest_code)
-                deduped.append(trip)
-            trips = deduped
+                deduped_dest.append(trip)
+            trips = deduped_dest
 
         return trips, opportunities
 
@@ -764,58 +1296,67 @@ def _parse_time_arg(raw: Optional[str]) -> Optional[time]:
 def _parse_weekdays_arg(raw: Optional[str]) -> Optional[Set[int]]:
     if not raw:
         return None
-    # User passes 1=Mon..7=Sun comma-separated
     return {(int(tok) - 1) % 7 for tok in raw.split(",") if tok.strip()}
 
 
 def _format_trip(idx: int, trip: ScoredTrip) -> str:
     open_jaw_tag = " [OPEN-JAW]" if trip.is_open_jaw else ""
+    if trip.is_mixed_airline:
+        airline_tag = (
+            f"[{trip.outbound_carrier_name} + {trip.inbound_carrier_name} · "
+            f"{trip.outbound_carrier_code}/{trip.inbound_carrier_code}]"
+        )
+    else:
+        airline_tag = f"[{trip.outbound_carrier_name} · {trip.outbound_carrier_code}]"
+
     out_dt = trip.outbound.departure_time
     out_arr = trip.outbound.arrival_time
     in_dt = trip.inbound.departure_time
     in_arr = trip.inbound.arrival_time
-    hol = f" | Holidays: {', '.join(dict.fromkeys(trip.public_holidays_used))}" if trip.public_holidays_used else ""
+    hol = (
+        f" | Holidays: {', '.join(dict.fromkeys(trip.public_holidays_used))}"
+        if trip.public_holidays_used
+        else ""
+    )
+    out_p = f" ({trip.outbound.price:.2f} {trip.currency})" if trip.outbound.price is not None else ""
+    in_p = f" ({trip.inbound.price:.2f} {trip.currency})" if trip.inbound.price is not None else ""
     return (
-        f"{idx:2d}. {trip.city_name} ({trip.outbound.destination}, {trip.country_code}){open_jaw_tag} "
+        f"{idx:2d}. {trip.city_name} ({trip.outbound.destination}, {trip.country_code}) "
+        f"{airline_tag}{open_jaw_tag} "
         f"— {trip.total_price:.2f} {trip.currency} | Score {trip.overall_score:.1f} "
         f"(P:{trip.price_score:.0f} L:{trip.leave_score:.0f} T:{trip.timing_score:.0f})\n"
         f"    {trip.leave_days} leave day(s) | {trip.nights} nights | "
         f"{trip.usable_dest_days:.1f} usable days | {trip.price_per_usable_day:.0f} {trip.currency}/day{hol}\n"
         f"    OUT: {trip.outbound.origin} {out_dt.strftime('%Y-%m-%d %a %H:%M')} -> "
-        f"{trip.outbound.destination} {out_arr.strftime('%H:%M')} ({trip.outbound.price:.2f} {trip.currency})\n"
+        f"{trip.outbound.destination} {out_arr.strftime('%H:%M')}{out_p}\n"
         f"    IN : {trip.inbound.origin} {in_dt.strftime('%Y-%m-%d %a %H:%M')} -> "
-        f"{trip.inbound.destination} {in_arr.strftime('%H:%M')} ({trip.inbound.price:.2f} {trip.currency})"
+        f"{trip.inbound.destination} {in_arr.strftime('%H:%M')}{in_p}"
     )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     today = date.today()
     parser = argparse.ArgumentParser(
-        description="Fast Ryanair deal, timing & holiday-leave optimizer"
+        description="Fast multi-airline deal, timing & holiday-leave optimizer"
     )
     parser.add_argument("--origins", nargs="+", default=["VNO", "KUN"], help="Origin IATA codes")
-    parser.add_argument(
-        "--start",
-        default=(today + timedelta(days=7)).isoformat(),
-        help="Start date (YYYY-MM-DD)",
-    )
-    parser.add_argument(
-        "--end",
-        default=(today + timedelta(days=75)).isoformat(),
-        help="End date (YYYY-MM-DD)",
-    )
+    parser.add_argument("--start", default=(today + timedelta(days=7)).isoformat())
+    parser.add_argument("--end", default=(today + timedelta(days=75)).isoformat())
     parser.add_argument("--min-nights", type=int, default=2)
     parser.add_argument("--max-nights", type=int, default=5)
     parser.add_argument("--max-price", type=float, default=200.0)
     parser.add_argument("--max-leave-days", type=int, default=None)
-    parser.add_argument(
-        "--preset",
-        choices=["all", "warm", "islands", "cities"],
-        default="all",
-    )
+    parser.add_argument("--preset", choices=["all", "warm", "islands", "cities"], default="all")
     parser.add_argument("--destinations", nargs="*", default=None, help="Airport or country codes")
     parser.add_argument("--exclude", nargs="*", default=None, help="Airport codes to exclude")
     parser.add_argument("--no-open-jaw", action="store_true")
+    parser.add_argument("--ryanair-only", action="store_true", help="Skip Kiwi multi-airline scan")
+    parser.add_argument(
+        "--airlines",
+        nargs="*",
+        default=None,
+        help="Filter airlines by code or name (e.g. wizzair airbaltic norwegian ryanair mixed)",
+    )
     parser.add_argument("--holiday-country", default="LT")
     parser.add_argument("--currency", default="EUR")
     parser.add_argument("--outbound-weekdays", default=None, help="e.g. 4,5,6 (1=Mon..7=Sun)")
@@ -823,11 +1364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--avoid-redeye", action="store_true")
     parser.add_argument("--free-departure-after", default="17:00", help="HH:MM or off")
     parser.add_argument("--free-arrival-before", default="09:00", help="HH:MM or off")
-    parser.add_argument(
-        "--weights",
-        choices=list(WEIGHT_PRESETS.keys()),
-        default="balanced",
-    )
+    parser.add_argument("--weights", choices=list(WEIGHT_PRESETS.keys()), default="balanced")
     parser.add_argument(
         "--sort",
         choices=["overall", "price", "leave", "value", "timing", "date"],
@@ -865,15 +1402,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             weights_preset=args.weights,
             sort_by=args.sort,
             best_per_destination=args.best_per_destination,
+            include_other_airlines=not args.ryanair_only,
+            airlines=args.airlines,
         )
     finally:
         finder.close()
     elapsed = time_module.perf_counter() - t0
 
+    carriers_seen = sorted(
+        {t.outbound_carrier_code for t in trips} | {t.inbound_carrier_code for t in trips}
+    )
     print(
         f"Origins: {', '.join(o.upper() for o in args.origins)} | "
         f"{start_date.isoformat()} -> {end_date.isoformat()} | "
         f"{args.min_nights}-{args.max_nights} nights | "
+        f"Airlines: {', '.join(carriers_seen) or 'none'} | "
         f"Holidays: {args.holiday_country.upper()} | Found {len(trips)} trips in {elapsed:.2f}s"
     )
     if opportunities:

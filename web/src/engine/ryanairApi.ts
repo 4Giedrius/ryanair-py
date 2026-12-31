@@ -188,6 +188,8 @@ function parseDailyFares(
       arrivalTime: f.arrivalDate,
       price: f.price.value,
       currency: f.price.currencyCode || fallbackCurrency,
+      carrierCode: "FR",
+      carrierName: "Ryanair",
     });
   }
   return out;
@@ -359,6 +361,7 @@ export async function fetchFareMatrix(options: {
     routeMeta,
     outboundByDest,
     inboundByDest,
+    providerTrips: [],
     fetchedAt: Date.now(),
     failedRoutes,
   };

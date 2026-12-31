@@ -19,10 +19,15 @@ import {
   HOLIDAY_COUNTRIES,
 } from "./engine/holidays";
 import {
+  clearKiwiCache,
+  EUROPEAN_COUNTRIES,
+  fetchKiwiMultiAirlineTrips,
+  WARM_SEARCH_COUNTRIES,
+} from "./engine/kiwiApi";
+import {
   clearFareCache,
   fetchActiveAirports,
   fetchFareMatrix,
-  type FetchMatrixProgress,
 } from "./engine/ryanairApi";
 import {
   buildTripsFromMatrix,
@@ -51,6 +56,8 @@ function buildDefaultParams(): SearchFilterParams {
     minNights: 2,
     maxNights: 5,
     allowOpenJaw: true,
+    includeOtherAirlines: true,
+    selectedAirlines: [],
     holidayCountry: "LT",
     currency: "EUR",
     preset: "all",
@@ -78,7 +85,8 @@ export default function App() {
   const [matrix, setMatrix] = useState<FareMatrix | null>(null);
   const [holidays, setHolidays] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState<FetchMatrixProgress | null>(null);
+  const [progressText, setProgressText] = useState("");
+  const [progressPct, setProgressPct] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [showWorkRules, setShowWorkRules] = useState(false);
@@ -86,25 +94,20 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const initialRunDone = useRef(false);
 
-  // Sync URL query params so links are always shareable
   useEffect(() => {
     const q = serializeParamsToQuery(params);
     const next = q ? `${window.location.pathname}?${q}` : window.location.pathname;
     window.history.replaceState(null, "", next);
   }, [params]);
 
-  // Load Ryanair active airports for autocomplete
   useEffect(() => {
     const ctrl = new AbortController();
     fetchActiveAirports(ctrl.signal)
       .then(setAirports)
-      .catch(() => {
-        // autocomplete gracefully falls back to manual 3-letter codes
-      });
+      .catch(() => {});
     return () => ctrl.abort();
   }, []);
 
-  // Load public holidays whenever holidayCountry or date range changes
   useEffect(() => {
     let active = true;
     fetchPublicHolidays(params.holidayCountry, params.startDate, params.endDate).then(
@@ -131,29 +134,91 @@ export default function App() {
 
       if (forceRefresh) {
         clearFareCache();
+        clearKiwiCache();
       }
       setLoading(true);
       setError(null);
-      setProgress({ done: 0, total: p.origins.length, currentRoute: "Loading routes…", phase: "routes" });
+      setProgressPct(5);
+      setProgressText(
+        p.includeOtherAirlines
+          ? "Scanning Ryanair routes + Wizz Air, airBaltic, Norwegian, easyJet…"
+          : "Loading live Ryanair routes…"
+      );
+
+      let frDone = 0;
+      let frTotal = 1;
+      let kwDone = 0;
+      let kwTotal = p.includeOtherAirlines ? 1 : 0;
+
+      const updateProgress = (label: string) => {
+        const total = frTotal + kwTotal;
+        const pct = total > 0 ? Math.min(99, Math.round(((frDone + kwDone) / total) * 100)) : 50;
+        setProgressPct(pct);
+        setProgressText(label);
+      };
+
+      const kiwiCountries =
+        p.preset === "warm" ? WARM_SEARCH_COUNTRIES : EUROPEAN_COUNTRIES;
 
       try {
-        const res = await fetchFareMatrix({
-          origins: p.origins,
-          startDate: p.startDate,
-          endDate: p.endDate,
-          currency: p.currency,
-          signal: ctrl.signal,
-          forceRefresh,
-          onProgress: setProgress,
-        });
+        const [ryanairRes, kiwiRes] = await Promise.all([
+          fetchFareMatrix({
+            origins: p.origins,
+            startDate: p.startDate,
+            endDate: p.endDate,
+            currency: p.currency,
+            signal: ctrl.signal,
+            forceRefresh,
+            onProgress: (pr) => {
+              frDone = pr.done;
+              frTotal = Math.max(1, pr.total);
+              updateProgress(
+                pr.phase === "routes"
+                  ? "Loading Ryanair routes…"
+                  : `Ryanair ${pr.done}/${pr.total}${p.includeOtherAirlines ? ` · Multi-airline ${kwDone}/${kwTotal}` : ""}`
+              );
+            },
+          }),
+          p.includeOtherAirlines
+            ? fetchKiwiMultiAirlineTrips({
+                origins: p.origins,
+                countries: kiwiCountries,
+                startDate: p.startDate,
+                endDate: p.endDate,
+                minNights: p.minNights,
+                maxNights: p.maxNights,
+                currency: p.currency,
+                excludeCarriers: ["FR"],
+                signal: ctrl.signal,
+                forceRefresh,
+                onProgress: (done, total, cc) => {
+                  kwDone = done;
+                  kwTotal = Math.max(1, total);
+                  updateProgress(
+                    `Ryanair ${frDone}/${frTotal} · Wizz/airBaltic/etc. ${done}/${total} (${cc})`
+                  );
+                },
+              })
+            : Promise.resolve({ trips: [], failedCountries: [] }),
+        ]);
+
         if (!ctrl.signal.aborted) {
-          setMatrix(res);
-          const totalRoutes = Object.values(res.routesByOrigin).reduce(
-            (sum, list) => sum + list.length,
-            0
-          );
-          if (totalRoutes === 0) {
-            setError("No direct Ryanair routes found for the selected origin(s).");
+          const mergedRouteMeta = { ...ryanairRes.routeMeta };
+          for (const pt of kiwiRes.trips) {
+            if (!mergedRouteMeta[pt.route.destination]) {
+              mergedRouteMeta[pt.route.destination] = pt.route;
+            }
+          }
+          const merged: FareMatrix = {
+            ...ryanairRes,
+            routeMeta: mergedRouteMeta,
+            providerTrips: kiwiRes.trips,
+            failedRoutes: [...ryanairRes.failedRoutes, ...kiwiRes.failedCountries],
+          };
+          setMatrix(merged);
+          setProgressPct(100);
+          if (Object.keys(mergedRouteMeta).length === 0 && kiwiRes.trips.length === 0) {
+            setError("No direct flights found for the selected origin(s) and date range.");
           }
         }
       } catch (err) {
@@ -173,7 +238,6 @@ export default function App() {
     [params]
   );
 
-  // Auto-run initial search so opening the link immediately loads live deals
   useEffect(() => {
     if (!initialRunDone.current) {
       initialRunDone.current = true;
@@ -186,9 +250,9 @@ export default function App() {
     [params.startDate, params.endDate, holidays]
   );
 
-  const { allTrips, displayedTrips, byDestination } = useMemo(() => {
+  const { allTrips, displayedTrips, byDestination, airlineCounts } = useMemo(() => {
     if (!matrix) {
-      return { allTrips: [], displayedTrips: [], byDestination: {} };
+      return { allTrips: [], displayedTrips: [], byDestination: {}, airlineCounts: {} };
     }
     const base = buildTripsFromMatrix(matrix, params, holidays);
     const q = destSearch.trim().toLowerCase();
@@ -197,17 +261,26 @@ export default function App() {
       t.cityName.toLowerCase().includes(q) ||
       t.destinationName.toLowerCase().includes(q) ||
       t.outbound.destination.toLowerCase().includes(q) ||
-      t.countryName.toLowerCase().includes(q);
+      t.countryName.toLowerCase().includes(q) ||
+      t.outboundCarrierName.toLowerCase().includes(q) ||
+      t.outboundCarrierCode.toLowerCase().includes(q);
     return {
       allTrips: base.allTrips.filter(matches),
       displayedTrips: base.displayedTrips.filter(matches),
       byDestination: base.byDestination,
+      airlineCounts: base.airlineCounts,
     };
   }, [matrix, params, holidays, destSearch]);
 
+  const sortedAirlinePills = useMemo(
+    () =>
+      Object.entries(airlineCounts).sort((a, b) => b[1].count - a[1].count),
+    [airlineCounts]
+  );
+
   const stats = useMemo(() => {
     if (!matrix) return null;
-    const destCount = Object.keys(matrix.routeMeta).length;
+    const destCount = new Set(allTrips.map((t) => t.outbound.destination)).size;
     const zeroLeaveCount = allTrips.filter((t) => t.leaveDays === 0).length;
     const cheapest = allTrips.reduce<number | null>(
       (min, t) => (min === null || t.totalPrice < min ? t.totalPrice : min),
@@ -222,8 +295,20 @@ export default function App() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
+  };
+
+  const toggleAirline = (key: string) => {
+    setParams((prev) => {
+      const exists = prev.selectedAirlines.includes(key);
+      return {
+        ...prev,
+        selectedAirlines: exists
+          ? prev.selectedAirlines.filter((k) => k !== key)
+          : [...prev.selectedAirlines, key],
+      };
+    });
   };
 
   const toggleWeekday = (field: "outboundWeekdays" | "inboundWeekdays", day: number) => {
@@ -249,11 +334,6 @@ export default function App() {
     HOLIDAY_COUNTRIES.find((c) => c.code === params.holidayCountry)?.flag ||
     countryCodeToFlag(params.holidayCountry);
 
-  const progressPct =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.done / progress.total) * 100))
-      : 0;
-
   return (
     <div className="min-h-screen bg-[#f4f6fb] pb-16">
       {/* Header */}
@@ -268,7 +348,7 @@ export default function App() {
                 FlightSmart
               </h1>
               <p className="text-xs text-blue-100">
-                Best prices · Best flight times · Least holiday days
+                Ryanair · Wizz Air · airBaltic · Norwegian · easyJet &amp; more
               </p>
             </div>
           </div>
@@ -392,17 +472,30 @@ export default function App() {
                   <option value="PLN">PLN zł</option>
                 </select>
               </div>
-              <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                <input
-                  type="checkbox"
-                  checked={params.allowOpenJaw}
-                  onChange={(e) =>
-                    setParams((p) => ({ ...p, allowOpenJaw: e.target.checked }))
-                  }
-                  className="rounded border-slate-300 text-[#073590]"
-                />
-                Mix origins (e.g. depart VNO, return KUN)
-              </label>
+              <div className="mt-1.5 space-y-1">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={params.allowOpenJaw}
+                    onChange={(e) =>
+                      setParams((p) => ({ ...p, allowOpenJaw: e.target.checked }))
+                    }
+                    className="rounded border-slate-300 text-[#073590]"
+                  />
+                  Mix origins (e.g. depart VNO, return KUN)
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={params.includeOtherAirlines}
+                    onChange={(e) =>
+                      setParams((p) => ({ ...p, includeOtherAirlines: e.target.checked }))
+                    }
+                    className="rounded border-slate-300 text-[#073590]"
+                  />
+                  Include Wizz Air, airBaltic, Norwegian, easyJet &amp; more
+                </label>
+              </div>
             </div>
           </div>
 
@@ -455,23 +548,19 @@ export default function App() {
               className="inline-flex items-center gap-2 rounded-xl bg-[#073590] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[#0a45bd] disabled:opacity-60"
             >
               <Search className="h-4 w-4" />
-              {loading ? "Scanning Routes…" : "Find Best Flights"}
+              {loading ? "Scanning Airlines…" : "Find Best Flights"}
             </button>
           </div>
 
-          {loading && progress && (
+          {loading && (
             <div className="mt-3">
               <div className="mb-1 flex items-center justify-between text-xs text-slate-600 tabular-nums">
-                <span>
-                  {progress.phase === "routes"
-                    ? "Loading live Ryanair routes…"
-                    : `Scanning ${progress.done} / ${progress.total} route-months ${progress.currentRoute ? `(${progress.currentRoute})` : ""}`}
-                </span>
+                <span>{progressText}</span>
                 <span className="font-semibold text-[#073590]">{progressPct}%</span>
               </div>
               <div className="h-2 overflow-hidden rounded-full bg-slate-100">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-[#073590] to-sky-500 transition-all duration-150"
+                  className="h-full rounded-full bg-gradient-to-r from-[#073590] via-fuchsia-500 to-sky-500 transition-all duration-150"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -497,7 +586,6 @@ export default function App() {
         {/* Instant Filter & Sort Bar */}
         <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            {/* Destination presets */}
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
@@ -522,18 +610,51 @@ export default function App() {
               ))}
             </div>
 
-            {/* Destination quick search */}
             <input
               type="text"
               value={destSearch}
               onChange={(e) => setDestSearch(e.target.value)}
-              placeholder="Filter city, country, IATA…"
-              className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs focus:border-[#073590] focus:bg-white focus:outline-none sm:w-52"
+              placeholder="Filter city, country, airline…"
+              className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs focus:border-[#073590] focus:bg-white focus:outline-none sm:w-56"
             />
           </div>
 
+          {/* Airlines Filter Pills */}
+          {sortedAirlinePills.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3">
+              <span className="mr-1 text-xs font-semibold text-slate-600">Airlines:</span>
+              <button
+                type="button"
+                onClick={() => setParams((p) => ({ ...p, selectedAirlines: [] }))}
+                className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold transition ${
+                  params.selectedAirlines.length === 0
+                    ? "border-slate-900 bg-slate-900 text-white"
+                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                All
+              </button>
+              {sortedAirlinePills.map(([key, info]) => {
+                const active = params.selectedAirlines.includes(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => toggleAirline(key)}
+                    className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums transition ${
+                      active
+                        ? "border-slate-900 bg-slate-900 text-white shadow-sm"
+                        : `${info.badgeClass} hover:opacity-85`
+                    }`}
+                  >
+                    {info.label} ({info.count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3 border-t border-slate-100 pt-3">
-            {/* Max Leave Days */}
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold text-slate-600">Leave:</span>
               {[
@@ -560,7 +681,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Max Price */}
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-slate-600 tabular-nums">
                 Max {currencySymbol(params.currency)}
@@ -580,7 +700,6 @@ export default function App() {
               />
             </div>
 
-            {/* No red-eyes */}
             <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-slate-700">
               <input
                 type="checkbox"
@@ -593,7 +712,6 @@ export default function App() {
               No red-eyes (≥06:30)
             </label>
 
-            {/* Work Rules toggle */}
             <button
               type="button"
               onClick={() => setShowWorkRules((v) => !v)}
@@ -801,7 +919,7 @@ export default function App() {
           <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center shadow-sm">
             <p className="text-base font-bold text-slate-800">No trips match your current filters</p>
             <p className="mt-1 text-sm text-slate-500">
-              Try raising the max price, allowing more leave days, or clearing the active holiday window.
+              Try raising the max price, allowing more leave days, or clearing the airline/holiday filter.
             </p>
             <button
               type="button"
@@ -811,6 +929,7 @@ export default function App() {
                   maxPrice: null,
                   maxLeaveDays: null,
                   preset: "all",
+                  selectedAirlines: [],
                   activeWindow: null,
                   outboundWeekdays: [],
                   inboundWeekdays: [],
@@ -825,8 +944,9 @@ export default function App() {
         ) : null}
 
         <footer className="mt-10 border-t border-slate-200 pt-5 text-center text-xs text-slate-400">
-          Prices fetched directly from Ryanair&apos;s public monthly fare calendar in your browser ·
-          Verify final baggage &amp; seat prices on Ryanair before booking · Public holidays via Nager.Date
+          Direct Ryanair fares via Ryanair&apos;s public monthly calendar · Wizz Air, airBaltic, Norwegian,
+          easyJet, Vueling, Transavia, SAS &amp; mixed-airline flights via Kiwi.com public API ·
+          Public holidays via Nager.Date · Verify final baggage &amp; seat prices before booking
         </footer>
       </main>
     </div>

@@ -1,6 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 @dataclass
@@ -42,8 +42,11 @@ class DailyFare:
     day: date
     departure_time: datetime
     arrival_time: datetime
-    price: float
+    price: Optional[float]
     currency: str
+    carrier_code: str = "FR"
+    carrier_name: str = "Ryanair"
+    flight_number: Optional[str] = None
 
 
 @dataclass
@@ -79,3 +82,10 @@ class ScoredTrip:
     timing_score: float
     overall_score: float
     booking_urls: List[str]
+    outbound_carrier_code: str = "FR"
+    outbound_carrier_name: str = "Ryanair"
+    inbound_carrier_code: str = "FR"
+    inbound_carrier_name: str = "Ryanair"
+    is_mixed_airline: bool = False
+    source: str = "ryanair"
+    booking_links: List[Tuple[str, str]] = field(default_factory=list)

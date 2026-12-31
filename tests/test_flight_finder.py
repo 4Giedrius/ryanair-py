@@ -4,10 +4,13 @@ from unittest.mock import Mock
 
 from flight_finder import (
     FlightFinder,
+    build_booking_links,
     build_ryanair_booking_urls,
     calculate_leave_days,
     calculate_timing_metrics,
+    expand_airline_codes,
     find_holiday_opportunities,
+    parse_kiwi_itineraries,
     score_trip,
 )
 from ryanair.types import DailyFare, RouteInfo
@@ -16,8 +19,8 @@ from ryanair.types import DailyFare, RouteInfo
 class TestFlightFinderLogic(unittest.TestCase):
     def test_leave_days_friday_evening_to_sunday(self):
         leave, holidays_used, breakdown = calculate_leave_days(
-            datetime(2027, 2, 5, 20, 45),  # Friday evening
-            datetime(2027, 2, 7, 19, 10),  # Sunday evening
+            datetime(2027, 2, 5, 20, 45),
+            datetime(2027, 2, 7, 19, 10),
             public_holidays={},
         )
         self.assertEqual(leave, 0)
@@ -25,16 +28,14 @@ class TestFlightFinderLogic(unittest.TestCase):
         self.assertEqual([d.kind for d in breakdown], ["free_departure", "weekend", "weekend"])
 
     def test_leave_days_uses_home_arrival_time_not_dest_departure(self):
-        # Departs BGY 07:15 (dest time), arrives VNO 10:45 (home time) -> Monday IS a leave day!
         leave_late, _, breakdown_late = calculate_leave_days(
-            datetime(2027, 2, 5, 20, 45),  # Fri evening
-            datetime(2027, 2, 8, 10, 45),  # Mon 10:45 home arrival
+            datetime(2027, 2, 5, 20, 45),
+            datetime(2027, 2, 8, 10, 45),
             public_holidays={},
         )
         self.assertEqual(leave_late, 1)
         self.assertEqual(breakdown_late[-1].kind, "leave")
 
-        # Arrives VNO 08:45 (home time) -> Monday is FREE!
         leave_early, _, breakdown_early = calculate_leave_days(
             datetime(2027, 2, 5, 20, 45),
             datetime(2027, 2, 8, 8, 45),
@@ -45,20 +46,18 @@ class TestFlightFinderLogic(unittest.TestCase):
 
     def test_leave_days_public_holidays_and_same_day(self):
         holidays = {date(2027, 3, 11): "Restoration of Independence Day"}
-        # Thu 2027-03-11 is a holiday in Lithuania
         leave, used, breakdown = calculate_leave_days(
             datetime(2027, 3, 11, 8, 0),
-            datetime(2027, 3, 14, 21, 0),  # Sun
+            datetime(2027, 3, 14, 21, 0),
             public_holidays=holidays,
         )
-        self.assertEqual(leave, 1)  # Only Friday March 12
+        self.assertEqual(leave, 1)
         self.assertEqual(used, ["Restoration of Independence Day"])
         self.assertEqual(
             [b.kind for b in breakdown],
             ["holiday", "leave", "weekend", "weekend"],
         )
 
-        # Same-day evening trip = 0 leave, same-day morning trip = 1 leave
         s_eve, _, b_eve = calculate_leave_days(
             datetime(2027, 2, 5, 18, 0), datetime(2027, 2, 5, 23, 0), {}
         )
@@ -105,16 +104,15 @@ class TestFlightFinderLogic(unittest.TestCase):
         _, _, usable_good, _, score_good = calculate_timing_metrics(good_out, good_in, 2)
         _, _, _, _, score_bad = calculate_timing_metrics(bad_out, bad_in, 2)
 
-        # Good usable: Feb 5 21:35->22:00 (0.42h) + Feb 6 (14h) + Feb 7 08:00->15:00 (7h) ≈ 21.42h
         self.assertAlmostEqual(usable_good, 21.42, places=1)
         self.assertGreater(score_good, score_bad)
 
     def test_find_holiday_opportunities_monday_tuesday_thursday_friday(self):
         holidays = {
-            date(2027, 3, 29): "Easter Monday",        # Monday
-            date(2027, 2, 16): "Independence Day",     # Tuesday
-            date(2027, 3, 11): "Restoration Day",      # Thursday
-            date(2027, 1, 1): "New Year's Day",        # Friday
+            date(2027, 3, 29): "Easter Monday",
+            date(2027, 2, 16): "Independence Day",
+            date(2027, 3, 11): "Restoration Day",
+            date(2027, 1, 1): "New Year's Day",
         }
         opps = find_holiday_opportunities(date(2026, 12, 28), date(2027, 4, 15), holidays)
 
@@ -165,7 +163,6 @@ class TestFlightFinderLogic(unittest.TestCase):
         )
         self.assertEqual(len(trips), 4)
         best = trips[0]
-        # Best should be open-jaw VNO -> BGY (Fri eve 22€) + BGY -> KUN (Sun eve 18€) = 40€, 0 leave!
         self.assertTrue(best.is_open_jaw)
         self.assertEqual(best.outbound.origin, "VNO")
         self.assertEqual(best.inbound.destination, "KUN")
@@ -175,7 +172,6 @@ class TestFlightFinderLogic(unittest.TestCase):
         self.assertIn("isReturn=false", best.booking_urls[0])
         self.assertIn("isReturn=false", best.booking_urls[1])
 
-        # Verify standard round-trip URL
         rt_urls = build_ryanair_booking_urls(
             DailyFare("VNO", "BGY", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 35), 22.0, "EUR"),
             DailyFare("BGY", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 17, 0), datetime(2027, 2, 7, 20, 30), 25.0, "EUR"),
@@ -183,7 +179,6 @@ class TestFlightFinderLogic(unittest.TestCase):
         self.assertEqual(len(rt_urls), 1)
         self.assertIn("isReturn=true", rt_urls[0])
 
-        # Disabling open-jaw should yield only standard round trips
         rt_only, _ = finder.search(
             origins=["VNO", "KUN"],
             start_date=date(2027, 2, 1),
@@ -212,6 +207,216 @@ class TestFlightFinderLogic(unittest.TestCase):
         self.assertEqual(cheap_zero.leave_days, 0)
         self.assertEqual(costly_leave.leave_days, 2)
         self.assertGreater(cheap_zero.overall_score, costly_leave.overall_score)
+
+    def test_kiwi_parsing_mixed_airline_and_booking_links(self):
+        payload = {
+            "data": {
+                "returnItineraries": {
+                    "__typename": "Itineraries",
+                    "itineraries": [
+                        {
+                            "price": {"amount": "67"},
+                            "bookingOptions": {
+                                "edges": [{"node": {"bookingUrl": "/en/booking/?token=abc"}}]
+                            },
+                            "outbound": {
+                                "sectorSegments": [
+                                    {
+                                        "segment": {
+                                            "code": "1913",
+                                            "carrier": {"code": "W6", "name": "Wizz Air"},
+                                            "source": {
+                                                "station": {"code": "VNO", "name": "Vilnius"},
+                                                "localTime": "2027-02-05T18:00:00",
+                                            },
+                                            "destination": {
+                                                "station": {
+                                                    "code": "BCN",
+                                                    "name": "Barcelona El Prat",
+                                                    "city": {
+                                                        "name": "Barcelona",
+                                                        "country": {"code": "ES", "name": "Spain"},
+                                                    },
+                                                },
+                                                "localTime": "2027-02-05T20:35:00",
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                            "inbound": {
+                                "sectorSegments": [
+                                    {
+                                        "segment": {
+                                            "code": "1914",
+                                            "carrier": {"code": "W6", "name": "Wizz Air"},
+                                            "source": {
+                                                "station": {"code": "BCN", "name": "Barcelona El Prat"},
+                                                "localTime": "2027-02-07T18:30:00",
+                                            },
+                                            "destination": {
+                                                "station": {"code": "VNO", "name": "Vilnius"},
+                                                "localTime": "2027-02-07T23:00:00",
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                        },
+                        {
+                            "price": {"amount": "152"},
+                            "bookingOptions": {
+                                "edges": [{"node": {"bookingUrl": "/en/booking/?token=mix"}}]
+                            },
+                            "outbound": {
+                                "sectorSegments": [
+                                    {
+                                        "segment": {
+                                            "code": "961",
+                                            "carrier": {"code": "BT", "name": "airBaltic"},
+                                            "source": {
+                                                "station": {"code": "VNO", "name": "Vilnius"},
+                                                "localTime": "2027-02-05T19:00:00",
+                                            },
+                                            "destination": {
+                                                "station": {
+                                                    "code": "AMS",
+                                                    "name": "Amsterdam Schiphol",
+                                                    "city": {
+                                                        "name": "Amsterdam",
+                                                        "country": {"code": "NL", "name": "Netherlands"},
+                                                    },
+                                                },
+                                                "localTime": "2027-02-05T20:30:00",
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                            "inbound": {
+                                "sectorSegments": [
+                                    {
+                                        "segment": {
+                                            "code": "2212",
+                                            "carrier": {"code": "W6", "name": "Wizz Air"},
+                                            "source": {
+                                                "station": {"code": "AMS", "name": "Amsterdam Schiphol"},
+                                                "localTime": "2027-02-07T18:00:00",
+                                            },
+                                            "destination": {
+                                                "station": {"code": "VNO", "name": "Vilnius"},
+                                                "localTime": "2027-02-07T21:25:00",
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                        },
+                    ],
+                }
+            }
+        }
+        parsed = parse_kiwi_itineraries(payload, "EUR")
+        self.assertEqual(len(parsed), 2)
+
+        wizz_out, wizz_in, wizz_route, wizz_price, wizz_url = parsed[0]
+        self.assertIsNone(wizz_out.price)
+        self.assertEqual(wizz_out.carrier_code, "W6")
+        self.assertEqual(wizz_out.flight_number, "W6 1913")
+        wizz_trip = score_trip(
+            wizz_out, wizz_in, wizz_route, {},
+            total_price_override=wizz_price, source="kiwi", provider_booking_url=wizz_url,
+        )
+        self.assertEqual(wizz_trip.total_price, 67.0)
+        self.assertFalse(wizz_trip.is_mixed_airline)
+        self.assertEqual(wizz_trip.booking_links[0][0], "Book on Wizz Air")
+        self.assertIn("wizzair.com", wizz_trip.booking_links[0][1])
+        self.assertEqual(wizz_trip.booking_links[1][0], "View on Kiwi")
+
+        mix_out, mix_in, mix_route, mix_price, mix_url = parsed[1]
+        mix_trip = score_trip(
+            mix_out, mix_in, mix_route, {},
+            total_price_override=mix_price, source="kiwi", provider_booking_url=mix_url,
+        )
+        self.assertTrue(mix_trip.is_mixed_airline)
+        self.assertEqual(mix_trip.outbound_carrier_code, "BT")
+        self.assertEqual(mix_trip.inbound_carrier_code, "W6")
+        self.assertEqual(mix_trip.booking_links, [("Book on Kiwi", "https://www.kiwi.com/en/booking/?token=mix")])
+
+        # Direct links for airBaltic / Norwegian / easyJet
+        bt_links = build_booking_links(
+            DailyFare("VNO", "RIX", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 0), None, "EUR", "BT", "airBaltic"),
+            DailyFare("RIX", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 20, 0), None, "EUR", "BT", "airBaltic"),
+            "/en/booking/?token=bt",
+        )
+        self.assertEqual(bt_links[0][0], "Book on airBaltic")
+        dy_links = build_booking_links(
+            DailyFare("VNO", "OSL", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 0), None, "EUR", "DY", "Norwegian"),
+            DailyFare("OSL", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 20, 0), None, "EUR", "D8", "Norwegian"),
+        )
+        self.assertEqual(dy_links[0][0], "Book on Norwegian")
+        ej_links = build_booking_links(
+            DailyFare("LTN", "BCN", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 22, 0), None, "EUR", "U2", "easyJet"),
+            DailyFare("BCN", "LTN", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 20, 0), None, "EUR", "U2", "easyJet"),
+        )
+        self.assertEqual(ej_links[0][0], "Book on easyJet")
+
+    def test_airline_alias_expansion_and_mixed_filtering(self):
+        self.assertEqual(expand_airline_codes(["wizzair"]), {"W6", "W4", "W9"})
+        self.assertEqual(expand_airline_codes(["airbaltic", "norwegian"]), {"BT", "DY", "D8"})
+
+        mock_api = Mock()
+        mock_api.get_routes.return_value = []
+        mock_kiwi = Mock()
+        mock_kiwi.search_country.return_value = [
+            (
+                DailyFare("VNO", "BCN", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 21, 35), None, "EUR", "W6", "Wizz Air"),
+                DailyFare("BCN", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 18, 0), datetime(2027, 2, 7, 22, 25), None, "EUR", "W6", "Wizz Air"),
+                RouteInfo("VNO", "BCN", "Barcelona", "Barcelona", "ES", "Spain"),
+                72.0,
+                "/en/booking/?token=w6-dup-high",
+            ),
+            (
+                DailyFare("VNO", "BCN", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 21, 35), None, "EUR", "W6", "Wizz Air"),
+                DailyFare("BCN", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 18, 0), datetime(2027, 2, 7, 22, 25), None, "EUR", "W6", "Wizz Air"),
+                RouteInfo("VNO", "BCN", "Barcelona", "Barcelona", "ES", "Spain"),
+                67.0,
+                "/en/booking/?token=w6-dup-low",
+            ),
+            (
+                DailyFare("VNO", "AMS", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 30), None, "EUR", "BT", "airBaltic"),
+                DailyFare("AMS", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 18, 0), datetime(2027, 2, 7, 21, 25), None, "EUR", "W6", "Wizz Air"),
+                RouteInfo("VNO", "AMS", "Amsterdam", "Amsterdam", "NL", "Netherlands"),
+                152.0,
+                "/en/booking/?token=mix",
+            ),
+        ]
+
+        finder = FlightFinder(currency="EUR", api=mock_api, kiwi_client=mock_kiwi, max_workers=2)
+        all_trips, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["ES", "NL"], holiday_country="",
+        )
+        # Deduplicated identical W6 flight keeping lower 67.0 price!
+        bcn_trips = [t for t in all_trips if t.outbound.destination == "BCN"]
+        self.assertEqual(len(bcn_trips), 1)
+        self.assertEqual(bcn_trips[0].total_price, 67.0)
+
+        wizz_only, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["ES", "NL"], holiday_country="",
+            airlines=["wizzair"],
+        )
+        self.assertEqual(len(wizz_only), 1)
+        self.assertEqual(wizz_only[0].outbound_carrier_code, "W6")
+
+        mixed_only, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["ES", "NL"], holiday_country="",
+            airlines=["mixed"],
+        )
+        self.assertEqual(len(mixed_only), 1)
+        self.assertTrue(mixed_only[0].is_mixed_airline)
 
 
 if __name__ == "__main__":

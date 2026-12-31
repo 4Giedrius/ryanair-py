@@ -25,8 +25,27 @@ export interface DailyFare {
   day: string; // YYYY-MM-DD
   departureTime: string; // YYYY-MM-DDTHH:MM:SS (origin local wall-clock)
   arrivalTime: string; // YYYY-MM-DDTHH:MM:SS (dest local wall-clock)
-  price: number;
+  price: number | null; // null when provider only supplies total round-trip price
   currency: string;
+  carrierCode: string;
+  carrierName: string;
+  flightNumber?: string;
+}
+
+export interface BookingLink {
+  label: string;
+  url: string;
+  kind: "direct" | "kiwi";
+}
+
+export interface ProviderRoundTrip {
+  source: "kiwi";
+  outbound: DailyFare;
+  inbound: DailyFare;
+  route: RouteInfo;
+  totalPrice: number;
+  currency: string;
+  providerBookingUrl?: string;
 }
 
 export type DayKind =
@@ -51,6 +70,12 @@ export interface ScoredTrip {
   countryCode: string;
   countryName: string;
   isOpenJaw: boolean;
+  isMixedAirline: boolean;
+  outboundCarrierCode: string;
+  outboundCarrierName: string;
+  inboundCarrierCode: string;
+  inboundCarrierName: string;
+  source: "ryanair" | "kiwi";
   totalPrice: number;
   currency: string;
   nights: number;
@@ -61,13 +86,14 @@ export interface ScoredTrip {
   leaveDays: number;
   publicHolidaysUsed: string[];
   dayBreakdown: DayBreakdown[];
-  efficiencyRatio: number; // Infinity when leaveDays === 0 && usableDestDays > 0
+  efficiencyRatio: number;
   pricePerUsableDay: number;
   priceScore: number;
   leaveScore: number;
   timingScore: number;
   overallScore: number;
   bookingUrls: string[];
+  bookingLinks: BookingLink[];
 }
 
 export interface HolidayOpportunity {
@@ -88,6 +114,7 @@ export interface FareMatrix {
   routeMeta: Record<string, RouteInfo>;
   outboundByDest: Record<string, DailyFare[]>;
   inboundByDest: Record<string, DailyFare[]>;
+  providerTrips: ProviderRoundTrip[];
   fetchedAt: number;
   failedRoutes: string[];
 }
@@ -104,6 +131,8 @@ export interface SearchFilterParams {
   minNights: number;
   maxNights: number;
   allowOpenJaw: boolean;
+  includeOtherAirlines: boolean;
+  selectedAirlines: string[]; // empty = all airlines
   holidayCountry: string;
   currency: string;
   preset: DestinationPreset;
