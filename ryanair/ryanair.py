@@ -5,12 +5,12 @@ This is done directly through Ryanair's API, and does not require an API key.
 import logging
 import sys
 from datetime import datetime, date, time
-from typing import Union, Optional
+from typing import List, Optional, Tuple, Union
 
 import backoff
 
 from ryanair.SessionManager import SessionManager
-from ryanair.types import Flight, Trip
+from ryanair.types import DailyFare, Flight, RouteInfo, Trip
 
 logger = logging.getLogger("ryanair")
 if not logger.handlers:
@@ -170,7 +170,7 @@ class Ryanair:
             'HU': ['BUD', 'DEB'],  # Hungary
             'IS': ['KEF'],  # Iceland
             'IE': ['DUB', 'SNN', 'ORK', 'KIR', 'NOC', 'GWY'],  # Ireland
-            'IT': ['FCO', 'CIA', 'MXP', 'BGY', 'VCE', 'TSF', 'BLQ', 'PSA', 'NAP', 'PMO', 'CAG', 'CTA', 'SUF', 'BRI', 'PSR', 'AOI', 'RMI', 'TRS', 'VRN', 'GOA', 'TRN'],  # Italy
+            'IT': ['FCO', 'CIA', 'MXP', 'BGY', 'VCE', 'TSF', 'BLQ', 'PSA', 'NAP', 'PMO', 'CAG', 'CTA', 'SUF', 'BRI', 'PSR', 'AOI', 'RMI', 'TRS', 'VRN', 'GOA', 'TRN', 'CRV', 'REG'],  # Italy
             'LV': ['RIX'],  # Latvia
             'LT': ['VNO', 'KUN', 'PLQ'],  # Lithuania
             'LU': ['LUX'],  # Luxembourg
@@ -191,7 +191,6 @@ class Ryanair:
             'UA': ['KBP', 'LWO'],  # Ukraine
             'IL': ['TLV'],  # Israel
             'JO': ['AMM', 'AQJ'],  # Jordan
-            'CY': ['LCA', 'PFO'],  # Cyprus
         }
         
         # Get airports for the country
@@ -327,4 +326,144 @@ class Ryanair:
             return available_dates
         except Exception as e:
             raise RyanairException(f"Failed to fetch available flight dates: {e}")
+
+    def get_routes(self, origin: str) -> List[RouteInfo]:
+        """Fetch live direct routes departing from an origin airport."""
+        origin = origin.upper()
+        url = (
+            "https://www.ryanair.com/api/views/locate/searchWidget/routes/en/airport/"
+            f"{origin}"
+        )
+        try:
+            data = self._retryable_query(url)
+        except Exception as e:
+            raise RyanairException(f"Failed to fetch routes from {origin}: {e}")
+
+        routes: List[RouteInfo] = []
+        for item in data or []:
+            arrival = item.get("arrivalAirport")
+            if not arrival or not arrival.get("code"):
+                continue
+            city = arrival.get("city") or {}
+            country = arrival.get("country") or {}
+            coords = arrival.get("coordinates") or {}
+            routes.append(
+                RouteInfo(
+                    origin=origin,
+                    destination=arrival["code"].upper(),
+                    destination_name=arrival.get("name") or arrival["code"].upper(),
+                    city_name=city.get("name") or arrival.get("name") or arrival["code"].upper(),
+                    country_code=(country.get("code") or "").upper(),
+                    country_name=country.get("name") or "",
+                    latitude=coords.get("latitude"),
+                    longitude=coords.get("longitude"),
+                    schengen=country.get("schengen"),
+                )
+            )
+        return routes
+
+    def get_round_trip_cheapest_per_day(
+        self,
+        origin: str,
+        destination: str,
+        month_date: Union[date, datetime, str],
+    ) -> Tuple[List[DailyFare], List[DailyFare]]:
+        """
+        Fetch cheapest outbound and inbound daily fares (with exact departure and
+        arrival local timestamps) for an entire month in a single API request.
+        """
+        origin = origin.upper()
+        destination = destination.upper()
+        month_start = self._format_month_start(month_date)
+        url = (
+            "https://www.ryanair.com/api/farfnd/v4/roundTripFares/"
+            f"{origin}/{destination}/cheapestPerDay"
+        )
+        params = {
+            "outboundMonthOfDate": month_start,
+            "inboundMonthOfDate": month_start,
+        }
+        if self.currency:
+            params["currency"] = self.currency
+
+        try:
+            data = self._retryable_query(url, params)
+        except Exception as e:
+            raise RyanairException(
+                f"Failed to fetch cheapest per day for {origin}-{destination} ({month_start}): {e}"
+            )
+
+        outbound_fares = self._parse_daily_fares(
+            (data.get("outbound") or {}).get("fares") or [], origin, destination
+        )
+        inbound_fares = self._parse_daily_fares(
+            (data.get("inbound") or {}).get("fares") or [], destination, origin
+        )
+        return outbound_fares, inbound_fares
+
+    def get_timetable(
+        self, origin: str, destination: str, year: int, month: int
+    ) -> dict:
+        """Fetch monthly flight timetable (all departures/arrivals per day)."""
+        origin = origin.upper()
+        destination = destination.upper()
+        url = (
+            "https://www.ryanair.com/api/timtbl/3/schedules/"
+            f"{origin}/{destination}/years/{year}/months/{month}"
+        )
+        try:
+            return self._retryable_query(url)
+        except Exception as e:
+            raise RyanairException(
+                f"Failed to fetch timetable for {origin}-{destination} ({year}-{month:02d}): {e}"
+            )
+
+    def _parse_daily_fares(
+        self, raw_fares: list, origin: str, destination: str
+    ) -> List[DailyFare]:
+        parsed: List[DailyFare] = []
+        for fare in raw_fares:
+            if not fare or fare.get("unavailable") or fare.get("soldOut"):
+                continue
+            price_info = fare.get("price")
+            dep_str = fare.get("departureDate")
+            arr_str = fare.get("arrivalDate")
+            day_str = fare.get("day")
+            if (
+                not price_info
+                or price_info.get("value") is None
+                or not dep_str
+                or not arr_str
+                or not day_str
+            ):
+                continue
+            currency = price_info.get("currencyCode") or self.currency or "EUR"
+            if self.currency and currency != self.currency:
+                logger.warning(
+                    f"Requested daily fares in {self.currency} but API responded with fares in {currency}"
+                )
+            parsed.append(
+                DailyFare(
+                    origin=origin,
+                    destination=destination,
+                    day=date.fromisoformat(day_str),
+                    departure_time=datetime.fromisoformat(dep_str),
+                    arrival_time=datetime.fromisoformat(arr_str),
+                    price=float(price_info["value"]),
+                    currency=currency,
+                )
+            )
+        return parsed
+
+    @staticmethod
+    def _format_month_start(d: Union[date, datetime, str]) -> str:
+        if isinstance(d, str):
+            parsed = date.fromisoformat(d[:10])
+        elif isinstance(d, datetime):
+            parsed = d.date()
+        elif isinstance(d, date):
+            parsed = d
+        else:
+            raise ValueError(f"Unsupported month_date type: {type(d)}")
+        return parsed.replace(day=1).isoformat()
 

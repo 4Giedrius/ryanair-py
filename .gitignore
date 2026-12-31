@@ -13,3 +13,8 @@ vcs.xml
 .vscode
 bin
 lib
+web/node_modules
+web/dist
+*.db
+*.log
+.DS_Store
