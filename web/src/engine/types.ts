@@ -35,7 +35,7 @@ export interface DailyFare {
 export interface BookingLink {
   label: string;
   url: string;
-  kind: "direct" | "kiwi";
+  kind: "direct" | "google";
 }
 
 export interface ProviderRoundTrip {

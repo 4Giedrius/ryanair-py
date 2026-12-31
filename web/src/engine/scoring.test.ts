@@ -252,19 +252,25 @@ describe("matrix pairing, open-jaw, multi-airline, URLs, and query sync", () => 
     const wizzOnly = buildTripsFromMatrix(mergedMatrix, { ...baseParams, selectedAirlines: ["wizz"] }, {});
     expect(wizzOnly.allTrips).toHaveLength(1);
     expect(wizzOnly.allTrips[0].totalPrice).toBe(67);
+    expect(wizzOnly.allTrips[0].bookingLinks).toHaveLength(1);
     expect(wizzOnly.allTrips[0].bookingLinks[0].label).toBe("Book on Wizz Air");
-    expect(wizzOnly.allTrips[0].bookingLinks[1].url).toContain("https://www.kiwi.com/en/booking/?t=w6");
+    expect(wizzOnly.allTrips[0].bookingLinks[0].url).toContain("wizzair.com");
+    expect(wizzOnly.allTrips[0].bookingLinks.every((l) => !l.url.includes("kiwi.com"))).toBe(true);
 
     const mixedOnly = buildTripsFromMatrix(mergedMatrix, { ...baseParams, selectedAirlines: ["mixed"] }, {});
     expect(mixedOnly.allTrips).toHaveLength(1);
     expect(mixedOnly.allTrips[0].isMixedAirline).toBe(true);
-    expect(mixedOnly.allTrips[0].bookingLinks[0].label).toBe("Book on Kiwi");
+    expect(mixedOnly.allTrips[0].bookingLinks).toHaveLength(2);
+    expect(mixedOnly.allTrips[0].bookingLinks[0].label).toBe("Book Out (airBaltic)");
+    expect(mixedOnly.allTrips[0].bookingLinks[1].label).toBe("Book Back (Wizz Air)");
+    expect(mixedOnly.allTrips[0].bookingLinks.every((l) => !l.url.includes("kiwi.com"))).toBe(true);
 
     const btLinks = buildBookingLinks(
       { ...parsed[1].outbound },
       { ...parsed[1].inbound, carrierCode: "BT", carrierName: "airBaltic" },
       "/en/booking/?t=bt"
     );
+    expect(btLinks).toHaveLength(1);
     expect(btLinks[0].label).toBe("Book on airBaltic");
     const dyLinks = buildBookingLinks(
       { ...parsed[0].outbound, carrierCode: "DY", carrierName: "Norwegian" },
@@ -276,6 +282,16 @@ describe("matrix pairing, open-jaw, multi-airline, URLs, and query sync", () => 
       { ...parsed[0].inbound, destination: "LTN", carrierCode: "U2", carrierName: "easyJet" }
     );
     expect(ejLinks[0].label).toBe("Book on easyJet");
+    const skLinks = buildBookingLinks(
+      { ...parsed[0].outbound, carrierCode: "SK", carrierName: "SAS" },
+      { ...parsed[0].inbound, carrierCode: "SK", carrierName: "SAS" },
+      "/en/booking/?t=sk"
+    );
+    expect(skLinks).toHaveLength(1);
+    expect(skLinks[0].label).toBe("Google Flights");
+    expect(skLinks[0].kind).toBe("google");
+    expect(skLinks[0].url).toContain("google.com/travel/flights");
+    expect(skLinks[0].url).not.toContain("kiwi.com");
   });
 
   it("scores cheap 0-leave trips above expensive multi-leave trips", () => {

@@ -329,9 +329,10 @@ class TestFlightFinderLogic(unittest.TestCase):
         )
         self.assertEqual(wizz_trip.total_price, 67.0)
         self.assertFalse(wizz_trip.is_mixed_airline)
+        self.assertEqual(len(wizz_trip.booking_links), 1)
         self.assertEqual(wizz_trip.booking_links[0][0], "Book on Wizz Air")
         self.assertIn("wizzair.com", wizz_trip.booking_links[0][1])
-        self.assertEqual(wizz_trip.booking_links[1][0], "View on Kiwi")
+        self.assertTrue(all("kiwi.com" not in u for _, u in wizz_trip.booking_links))
 
         mix_out, mix_in, mix_route, mix_price, mix_url = parsed[1]
         mix_trip = score_trip(
@@ -341,14 +342,20 @@ class TestFlightFinderLogic(unittest.TestCase):
         self.assertTrue(mix_trip.is_mixed_airline)
         self.assertEqual(mix_trip.outbound_carrier_code, "BT")
         self.assertEqual(mix_trip.inbound_carrier_code, "W6")
-        self.assertEqual(mix_trip.booking_links, [("Book on Kiwi", "https://www.kiwi.com/en/booking/?token=mix")])
+        self.assertEqual(len(mix_trip.booking_links), 2)
+        self.assertEqual(mix_trip.booking_links[0][0], "Book Out (airBaltic)")
+        self.assertIn("airbaltic.com", mix_trip.booking_links[0][1])
+        self.assertEqual(mix_trip.booking_links[1][0], "Book Back (Wizz Air)")
+        self.assertIn("wizzair.com", mix_trip.booking_links[1][1])
+        self.assertTrue(all("kiwi.com" not in u for _, u in mix_trip.booking_links))
 
-        # Direct links for airBaltic / Norwegian / easyJet
+        # Direct links for airBaltic / Norwegian / easyJet and Google Flights for other carriers
         bt_links = build_booking_links(
             DailyFare("VNO", "RIX", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 0), None, "EUR", "BT", "airBaltic"),
             DailyFare("RIX", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 20, 0), None, "EUR", "BT", "airBaltic"),
             "/en/booking/?token=bt",
         )
+        self.assertEqual(len(bt_links), 1)
         self.assertEqual(bt_links[0][0], "Book on airBaltic")
         dy_links = build_booking_links(
             DailyFare("VNO", "OSL", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 0), None, "EUR", "DY", "Norwegian"),
@@ -360,6 +367,15 @@ class TestFlightFinderLogic(unittest.TestCase):
             DailyFare("BCN", "LTN", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 20, 0), None, "EUR", "U2", "easyJet"),
         )
         self.assertEqual(ej_links[0][0], "Book on easyJet")
+        sk_links = build_booking_links(
+            DailyFare("VNO", "CPH", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 0), None, "EUR", "SK", "SAS"),
+            DailyFare("CPH", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 19, 0), datetime(2027, 2, 7, 22, 0), None, "EUR", "SK", "SAS"),
+            "/en/booking/?token=sk",
+        )
+        self.assertEqual(len(sk_links), 1)
+        self.assertEqual(sk_links[0][0], "Google Flights")
+        self.assertIn("google.com/travel/flights", sk_links[0][1])
+        self.assertNotIn("kiwi.com", sk_links[0][1])
 
     def test_airline_alias_expansion_and_mixed_filtering(self):
         self.assertEqual(expand_airline_codes(["wizzair"]), {"W6", "W4", "W9"})

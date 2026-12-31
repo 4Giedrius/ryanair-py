@@ -320,75 +320,144 @@ export function buildBookingUrls(outbound: DailyFare, inbound: DailyFare): strin
   ];
 }
 
-function normalizeKiwiUrl(rawUrl?: string): string | null {
-  if (!rawUrl) return null;
-  if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) return rawUrl;
-  return `https://www.kiwi.com${rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl}`;
+function googleFlightsUrl(
+  origin: string,
+  destination: string,
+  outDay: string,
+  currency: string,
+  inDay?: string
+): string {
+  const cur = (currency || "EUR").toUpperCase();
+  const q = inDay
+    ? `Flights from ${origin} to ${destination} on ${outDay} returning ${inDay}`
+    : `Flights from ${origin} to ${destination} on ${outDay} one way`;
+  return `https://www.google.com/travel/flights?hl=en&curr=${cur}&q=${encodeURIComponent(q)}`;
+}
+
+function oneWayBookingLink(leg: DailyFare, direction: "Out" | "Back"): BookingLink {
+  const group = getAirlineGroup(leg.carrierCode, leg.carrierName).key;
+  if (group === "ryanair") {
+    return {
+      label: `Book ${direction} (Ryanair)`,
+      url: `https://www.ryanair.com/ie/en/trip/flights/select?adults=1&teens=0&children=0&infants=0&dateOut=${leg.day}&isConnectedFlight=false&discount=0&promoCode=&isReturn=false&originIata=${leg.origin}&destinationIata=${leg.destination}`,
+      kind: "direct",
+    };
+  }
+  if (group === "wizz") {
+    return {
+      label: `Book ${direction} (Wizz Air)`,
+      url: `https://wizzair.com/en-gb/booking/select-flight/${leg.origin}/${leg.destination}/${leg.day}/null/1/0/0/null`,
+      kind: "direct",
+    };
+  }
+  if (group === "airbaltic") {
+    return {
+      label: `Book ${direction} (airBaltic)`,
+      url: `https://www.airbaltic.com/en/book-flight?originCode=${leg.origin}&destinCode=${leg.destination}&departureDate=${leg.day}&tripType=oneway&numAdt=1`,
+      kind: "direct",
+    };
+  }
+  if (group === "norwegian") {
+    const d = parseWallDate(leg.day);
+    const dMonth = `${d.year}${String(d.month).padStart(2, "0")}`;
+    return {
+      label: `Book ${direction} (Norwegian)`,
+      url: `https://www.norwegian.com/en/ipc/availability/avaday?D_City=${leg.origin}&A_City=${leg.destination}&D_Day=${String(d.day).padStart(2, "0")}&D_Month=${dMonth}&TripType=1&AdultCount=1`,
+      kind: "direct",
+    };
+  }
+  if (group === "easyjet") {
+    return {
+      label: `Book ${direction} (easyJet)`,
+      url: `https://www.easyjet.com/en/buy/flights?dep=${leg.origin}&dest=${leg.destination}&dd=${leg.day}&apax=1`,
+      kind: "direct",
+    };
+  }
+  return {
+    label: `${direction} · Google Flights`,
+    url: googleFlightsUrl(leg.origin, leg.destination, leg.day, leg.currency),
+    kind: "google",
+  };
 }
 
 export function buildBookingLinks(
   outbound: DailyFare,
   inbound: DailyFare,
-  providerBookingUrl?: string
+  _providerBookingUrl?: string
 ): BookingLink[] {
   const outGroup = getAirlineGroup(outbound.carrierCode, outbound.carrierName).key;
   const inGroup = getAirlineGroup(inbound.carrierCode, inbound.carrierName).key;
   const sameOrigin = outbound.origin === inbound.destination;
-  const kiwiUrl = normalizeKiwiUrl(providerBookingUrl);
 
-  if (outGroup === "ryanair" && inGroup === "ryanair") {
-    const urls = buildBookingUrls(outbound, inbound);
-    if (urls.length === 1) {
-      return [{ label: "Book on Ryanair", url: urls[0], kind: "direct" }];
-    }
-    return [
-      { label: "Book Out", url: urls[0], kind: "direct" },
-      { label: "Book Back", url: urls[1], kind: "direct" },
-    ];
-  }
-
-  const links: BookingLink[] = [];
   if (sameOrigin && outGroup === inGroup) {
+    if (outGroup === "ryanair") {
+      return [
+        {
+          label: "Book on Ryanair",
+          url: buildBookingUrls(outbound, inbound)[0],
+          kind: "direct",
+        },
+      ];
+    }
     if (outGroup === "wizz") {
-      links.push({
-        label: "Book on Wizz Air",
-        url: `https://wizzair.com/en-gb/booking/select-flight/${outbound.origin}/${outbound.destination}/${outbound.day}/${inbound.day}/1/0/0/null`,
-        kind: "direct",
-      });
-    } else if (outGroup === "airbaltic") {
-      links.push({
-        label: "Book on airBaltic",
-        url: `https://www.airbaltic.com/en/book-flight?originCode=${outbound.origin}&destinCode=${outbound.destination}&departureDate=${outbound.day}&returnDate=${inbound.day}&tripType=roundtrip&numAdt=1`,
-        kind: "direct",
-      });
-    } else if (outGroup === "norwegian") {
+      return [
+        {
+          label: "Book on Wizz Air",
+          url: `https://wizzair.com/en-gb/booking/select-flight/${outbound.origin}/${outbound.destination}/${outbound.day}/${inbound.day}/1/0/0/null`,
+          kind: "direct",
+        },
+      ];
+    }
+    if (outGroup === "airbaltic") {
+      return [
+        {
+          label: "Book on airBaltic",
+          url: `https://www.airbaltic.com/en/book-flight?originCode=${outbound.origin}&destinCode=${outbound.destination}&departureDate=${outbound.day}&returnDate=${inbound.day}&tripType=roundtrip&numAdt=1`,
+          kind: "direct",
+        },
+      ];
+    }
+    if (outGroup === "norwegian") {
       const dOut = parseWallDate(outbound.day);
       const dIn = parseWallDate(inbound.day);
       const dMonth = `${dOut.year}${String(dOut.month).padStart(2, "0")}`;
       const rMonth = `${dIn.year}${String(dIn.month).padStart(2, "0")}`;
-      links.push({
-        label: "Book on Norwegian",
-        url: `https://www.norwegian.com/en/ipc/availability/avaday?D_City=${outbound.origin}&A_City=${outbound.destination}&D_Day=${String(dOut.day).padStart(2, "0")}&D_Month=${dMonth}&R_Day=${String(dIn.day).padStart(2, "0")}&R_Month=${rMonth}&TripType=2&AdultCount=1`,
-        kind: "direct",
-      });
-    } else if (outGroup === "easyjet") {
-      links.push({
-        label: "Book on easyJet",
-        url: `https://www.easyjet.com/en/buy/flights?dep=${outbound.origin}&dest=${outbound.destination}&dd=${outbound.day}&rd=${inbound.day}&apax=1`,
-        kind: "direct",
-      });
+      return [
+        {
+          label: "Book on Norwegian",
+          url: `https://www.norwegian.com/en/ipc/availability/avaday?D_City=${outbound.origin}&A_City=${outbound.destination}&D_Day=${String(dOut.day).padStart(2, "0")}&D_Month=${dMonth}&R_Day=${String(dIn.day).padStart(2, "0")}&R_Month=${rMonth}&TripType=2&AdultCount=1`,
+          kind: "direct",
+        },
+      ];
     }
+    if (outGroup === "easyjet") {
+      return [
+        {
+          label: "Book on easyJet",
+          url: `https://www.easyjet.com/en/buy/flights?dep=${outbound.origin}&dest=${outbound.destination}&dd=${outbound.day}&rd=${inbound.day}&apax=1`,
+          kind: "direct",
+        },
+      ];
+    }
+    return [
+      {
+        label: "Google Flights",
+        url: googleFlightsUrl(
+          outbound.origin,
+          outbound.destination,
+          outbound.day,
+          outbound.currency,
+          inbound.day
+        ),
+        kind: "google",
+      },
+    ];
   }
 
-  if (kiwiUrl) {
-    links.push({
-      label: links.length > 0 ? "Kiwi" : "Book on Kiwi",
-      url: kiwiUrl,
-      kind: "kiwi",
-    });
-  }
-
-  return links;
+  return [
+    oneWayBookingLink(outbound, "Out"),
+    oneWayBookingLink(inbound, "Back"),
+  ];
 }
 
 export function scoreTrip(

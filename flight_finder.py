@@ -28,6 +28,7 @@ import time as time_module
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote
 
 import requests
 
@@ -363,12 +364,74 @@ def build_ryanair_booking_urls(outbound: DailyFare, inbound: DailyFare) -> List[
     ]
 
 
-def _normalize_kiwi_url(raw_url: Optional[str]) -> Optional[str]:
-    if not raw_url:
-        return None
-    if raw_url.startswith("http://") or raw_url.startswith("https://"):
-        return raw_url
-    return f"https://www.kiwi.com{raw_url if raw_url.startswith('/') else '/' + raw_url}"
+def _google_flights_url(
+    origin: str,
+    destination: str,
+    out_day: date,
+    currency: str,
+    in_day: Optional[date] = None,
+) -> str:
+    cur = (currency or "EUR").upper()
+    if in_day is None:
+        q = f"Flights from {origin} to {destination} on {out_day.isoformat()} one way"
+    else:
+        q = (
+            f"Flights from {origin} to {destination} on {out_day.isoformat()} "
+            f"returning {in_day.isoformat()}"
+        )
+    return f"https://www.google.com/travel/flights?hl=en&curr={cur}&q={quote(q)}"
+
+
+def _airline_group_key(carrier_code: str) -> str:
+    c = (carrier_code or "FR").upper()
+    for group in ("ryanair", "wizz", "airbaltic", "norwegian", "easyjet"):
+        if c in AIRLINE_ALIASES[group]:
+            return group
+    return c.lower()
+
+
+def _one_way_booking_link(leg: DailyFare, direction: str) -> Tuple[str, str]:
+    group = _airline_group_key(leg.carrier_code)
+    d_iso = leg.day.isoformat()
+    if group == "ryanair":
+        url = (
+            "https://www.ryanair.com/ie/en/trip/flights/select"
+            f"?adults=1&teens=0&children=0&infants=0&dateOut={d_iso}"
+            f"&isConnectedFlight=false&discount=0&promoCode=&isReturn=false"
+            f"&originIata={leg.origin}&destinationIata={leg.destination}"
+        )
+        return (f"Book {direction} (Ryanair)", url)
+    if group == "wizz":
+        url = (
+            f"https://wizzair.com/en-gb/booking/select-flight/"
+            f"{leg.origin}/{leg.destination}/{d_iso}/null/1/0/0/null"
+        )
+        return (f"Book {direction} (Wizz Air)", url)
+    if group == "airbaltic":
+        url = (
+            f"https://www.airbaltic.com/en/book-flight?"
+            f"originCode={leg.origin}&destinCode={leg.destination}"
+            f"&departureDate={d_iso}&tripType=oneway&numAdt=1"
+        )
+        return (f"Book {direction} (airBaltic)", url)
+    if group == "norwegian":
+        url = (
+            f"https://www.norwegian.com/en/ipc/availability/avaday?"
+            f"D_City={leg.origin}&A_City={leg.destination}"
+            f"&D_Day={leg.day.day:02d}&D_Month={leg.day.strftime('%Y%m')}"
+            f"&TripType=1&AdultCount=1"
+        )
+        return (f"Book {direction} (Norwegian)", url)
+    if group == "easyjet":
+        url = (
+            f"https://www.easyjet.com/en/buy/flights?"
+            f"dep={leg.origin}&dest={leg.destination}&dd={d_iso}&apax=1"
+        )
+        return (f"Book {direction} (easyJet)", url)
+    return (
+        f"{direction} · Google Flights",
+        _google_flights_url(leg.origin, leg.destination, leg.day, leg.currency),
+    )
 
 
 def build_booking_links(
@@ -376,56 +439,57 @@ def build_booking_links(
     inbound: DailyFare,
     provider_booking_url: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
-    """Build labeled (label, url) booking links, preferring direct airline sites."""
-    out_c = (outbound.carrier_code or "FR").upper()
-    in_c = (inbound.carrier_code or "FR").upper()
-    kiwi_url = _normalize_kiwi_url(provider_booking_url)
+    """Build labeled (label, url) booking links using direct airline sites or Google Flights."""
+    del provider_booking_url  # Kiwi booking buttons intentionally omitted
+    out_group = _airline_group_key(outbound.carrier_code)
+    in_group = _airline_group_key(inbound.carrier_code)
     same_origin = outbound.origin == inbound.destination
 
-    if out_c in AIRLINE_ALIASES["ryanair"] and in_c in AIRLINE_ALIASES["ryanair"]:
-        urls = build_ryanair_booking_urls(outbound, inbound)
-        if len(urls) == 1:
-            return [("Book on Ryanair", urls[0])]
-        return [("Book Out (Ryanair)", urls[0]), ("Book Back (Ryanair)", urls[1])]
-
-    links: List[Tuple[str, str]] = []
-    if same_origin:
-        if out_c in AIRLINE_ALIASES["wizz"] and in_c in AIRLINE_ALIASES["wizz"]:
-            links.append((
+    if same_origin and out_group == in_group:
+        if out_group == "ryanair":
+            return [("Book on Ryanair", build_ryanair_booking_urls(outbound, inbound)[0])]
+        if out_group == "wizz":
+            return [(
                 "Book on Wizz Air",
                 f"https://wizzair.com/en-gb/booking/select-flight/"
                 f"{outbound.origin}/{outbound.destination}/"
                 f"{outbound.day.isoformat()}/{inbound.day.isoformat()}/1/0/0/null",
-            ))
-        elif out_c == "BT" and in_c == "BT":
-            links.append((
+            )]
+        if out_group == "airbaltic":
+            return [(
                 "Book on airBaltic",
                 f"https://www.airbaltic.com/en/book-flight?"
                 f"originCode={outbound.origin}&destinCode={outbound.destination}"
                 f"&departureDate={outbound.day.isoformat()}&returnDate={inbound.day.isoformat()}"
                 f"&tripType=roundtrip&numAdt=1",
-            ))
-        elif out_c in AIRLINE_ALIASES["norwegian"] and in_c in AIRLINE_ALIASES["norwegian"]:
-            links.append((
+            )]
+        if out_group == "norwegian":
+            return [(
                 "Book on Norwegian",
                 f"https://www.norwegian.com/en/ipc/availability/avaday?"
                 f"D_City={outbound.origin}&A_City={outbound.destination}"
                 f"&D_Day={outbound.day.day:02d}&D_Month={outbound.day.strftime('%Y%m')}"
                 f"&R_Day={inbound.day.day:02d}&R_Month={inbound.day.strftime('%Y%m')}"
                 f"&TripType=2&AdultCount=1",
-            ))
-        elif out_c in AIRLINE_ALIASES["easyjet"] and in_c in AIRLINE_ALIASES["easyjet"]:
-            links.append((
+            )]
+        if out_group == "easyjet":
+            return [(
                 "Book on easyJet",
                 f"https://www.easyjet.com/en/buy/flights?"
                 f"dep={outbound.origin}&dest={outbound.destination}"
                 f"&dd={outbound.day.isoformat()}&rd={inbound.day.isoformat()}&apax=1",
-            ))
+            )]
+        return [(
+            "Google Flights",
+            _google_flights_url(
+                outbound.origin, outbound.destination, outbound.day, outbound.currency, inbound.day
+            ),
+        )]
 
-    if kiwi_url:
-        label = "View on Kiwi" if links else "Book on Kiwi"
-        links.append((label, kiwi_url))
-    return links
+    return [
+        _one_way_booking_link(outbound, "Out"),
+        _one_way_booking_link(inbound, "Back"),
+    ]
 
 
 def score_trip(

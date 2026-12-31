@@ -197,7 +197,9 @@ export function TripCard({
             <div className="text-[11px] text-slate-500 tabular-nums">
               {hasLegPrices
                 ? `${formatMoney(trip.outbound.price!, trip.currency)} out · ${formatMoney(trip.inbound.price!, trip.currency)} back`
-                : `Direct round-trip · via Kiwi`}
+                : trip.isMixedAirline
+                  ? `Direct · mixed airlines`
+                  : `Direct round-trip`}
             </div>
             <div className="text-[11px] font-medium text-emerald-700 tabular-nums">
               {formatMoney(trip.pricePerUsableDay, trip.currency)} / usable day
@@ -317,12 +319,10 @@ export function TripCard({
                 target="_blank"
                 rel="noopener noreferrer"
                 className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold shadow-sm transition ${
-                  idx === 0
-                    ? link.kind === "direct"
+                  link.kind === "google"
+                    ? "border border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100"
+                    : idx === 0
                       ? "bg-[#073590] text-white hover:bg-[#0a45bd]"
-                      : "bg-emerald-700 text-white hover:bg-emerald-800"
-                    : link.kind === "kiwi"
-                      ? "border border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
                       : "bg-emerald-700 text-white hover:bg-emerald-800"
                 }`}
               >
