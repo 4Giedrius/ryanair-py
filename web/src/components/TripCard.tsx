@@ -353,11 +353,11 @@ export function TripCard({
                 {otherAlts.map((alt) => (
                   <tr key={alt.id} className="hover:bg-white">
                     <td className="py-2 pr-3 font-medium text-slate-800 tabular-nums">
-                      {alt.outbound.origin} {formatCompactDay(alt.outbound.departureTime)}{" "}
-                      {formatTimeHHMM(alt.outbound.departureTime)}
+                      {alt.outbound.origin} {formatShortDay(alt.outbound.departureTime)}{" "}
+                      {formatTimeHHMM(alt.outbound.departureTime)}→{formatTimeHHMM(alt.outbound.arrivalTime)}
                     </td>
                     <td className="py-2 pr-3 font-medium text-slate-800 tabular-nums">
-                      {alt.inbound.destination} {formatCompactDay(alt.inbound.departureTime)}{" "}
+                      {alt.inbound.destination} {formatShortDay(alt.inbound.departureTime)}{" "}
                       {formatTimeHHMM(alt.inbound.departureTime)}→{formatTimeHHMM(alt.inbound.arrivalTime)}
                     </td>
                     <td className="py-2 pr-3 text-slate-600 tabular-nums">{alt.nights}n</td>

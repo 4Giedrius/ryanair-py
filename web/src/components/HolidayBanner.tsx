@@ -1,5 +1,5 @@
 import { CalendarHeart, X } from "lucide-react";
-import { formatCompactDay } from "../engine/datetime";
+import { formatShortDay } from "../engine/datetime";
 import type { HolidayOpportunity } from "../engine/types";
 
 interface HolidayBannerProps {
@@ -76,7 +76,7 @@ export function HolidayBanner({
                   isSelected ? "text-emerald-100" : "text-slate-500"
                 }`}
               >
-                {formatCompactDay(opp.startDate)} → {formatCompactDay(opp.endDate)} ·{" "}
+                {formatShortDay(opp.startDate)} → {formatShortDay(opp.endDate)} ·{" "}
                 {opp.note}
               </div>
             </button>
