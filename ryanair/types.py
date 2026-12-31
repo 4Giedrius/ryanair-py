@@ -57,6 +57,15 @@ class DayBreakdown:
 
 
 @dataclass
+class PriceRating:
+    verdict: str  # "great" | "good" | "typical" | "expensive" | "unknown"
+    cheaper_than: int
+    delta_pct: int
+    median: Optional[float]
+    sample_count: int
+
+
+@dataclass
 class ScoredTrip:
     outbound: DailyFare
     inbound: DailyFare
@@ -89,3 +98,7 @@ class ScoredTrip:
     is_mixed_airline: bool = False
     source: str = "ryanair"
     booking_links: List[Tuple[str, str]] = field(default_factory=list)
+    metro_key: str = ""
+    metro_name: str = ""
+    is_dest_airport_swap: bool = False
+    price_rating: Optional[PriceRating] = None

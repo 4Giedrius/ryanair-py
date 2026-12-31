@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover - optional fallback when holidays isn't 
     holidays_lib = None
 
 from ryanair import DailyFare, DayBreakdown, RouteInfo, Ryanair, ScoredTrip
+from ryanair.types import PriceRating
 
 logger = logging.getLogger("flight_finder")
 
@@ -95,6 +96,115 @@ WEIGHT_PRESETS: Dict[str, Tuple[float, float, float]] = {
     "leave": (0.22, 0.58, 0.20),
     "timing": (0.22, 0.23, 0.55),
 }
+
+METRO_AREAS: Dict[str, Tuple[str, Set[str]]] = {
+    "MILAN": ("Milan", {"MXP", "BGY", "LIN"}),
+    "LONDON": ("London", {"STN", "LTN", "LGW", "LHR", "LCY", "SEN"}),
+    "ROME": ("Rome", {"FCO", "CIA"}),
+    "PARIS": ("Paris", {"CDG", "ORY", "BVA"}),
+    "BRUSSELS": ("Brussels", {"BRU", "CRL"}),
+    "STOCKHOLM": ("Stockholm", {"ARN", "NYO", "BMA", "VST"}),
+    "OSLO": ("Oslo", {"OSL", "TRF"}),
+    "WARSAW": ("Warsaw", {"WAW", "WMI", "RDO"}),
+    "VENICE": ("Venice", {"VCE", "TSF"}),
+    "BARCELONA": ("Barcelona", {"BCN", "GRO", "REU"}),
+    "FRANKFURT": ("Frankfurt", {"FRA", "HHN"}),
+    "DUSSELDORF": ("Düsseldorf", {"DUS", "NRN", "CGN"}),
+    "TENERIFE": ("Tenerife", {"TFS", "TFN"}),
+    "GLASGOW": ("Glasgow", {"GLA", "PIK"}),
+    "BELFAST": ("Belfast", {"BFS", "BHD"}),
+    "BUCHAREST": ("Bucharest", {"OTP", "BBU"}),
+    "ISTANBUL": ("Istanbul", {"IST", "SAW"}),
+}
+_AIRPORT_TO_METRO: Dict[str, Tuple[str, str]] = {
+    code: (metro_key, metro_name)
+    for metro_key, (metro_name, codes) in METRO_AREAS.items()
+    for code in codes
+}
+
+
+def get_metro_info(iata_code: str, fallback_city: str = "") -> Tuple[str, str]:
+    code = (iata_code or "").upper()
+    if code in _AIRPORT_TO_METRO:
+        return _AIRPORT_TO_METRO[code]
+    return code, (fallback_city or code)
+
+
+def _percentile(sorted_vals: Sequence[float], p: float) -> float:
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (len(sorted_vals) - 1) * p
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def rate_price(price: float, comparable_prices: Sequence[float]) -> PriceRating:
+    """Rate a fare against comparable route prices (minimum 6 samples)."""
+    vals = sorted(float(p) for p in comparable_prices if p is not None and p > 0)
+    if len(vals) < 6:
+        return PriceRating(
+            verdict="unknown",
+            cheaper_than=0,
+            delta_pct=0,
+            median=round(_percentile(vals, 0.5), 2) if vals else None,
+            sample_count=len(vals),
+        )
+    median = _percentile(vals, 0.5)
+    p75 = _percentile(vals, 0.75)
+    cheaper_than = int(round(100.0 * sum(1 for v in vals if v > price) / len(vals)))
+    delta_pct = int(round(((price - median) / median) * 100.0)) if median > 0 else 0
+    if cheaper_than >= 80:
+        verdict = "great"
+    elif cheaper_than >= 55:
+        verdict = "good"
+    elif price > p75:
+        verdict = "expensive"
+    else:
+        verdict = "typical"
+    return PriceRating(
+        verdict=verdict,
+        cheaper_than=cheaper_than,
+        delta_pct=delta_pct,
+        median=round(median, 2),
+        sample_count=len(vals),
+    )
+
+
+KIWI_ONEWAY_URL = (
+    "https://api.skypicker.com/umbrella/v2/graphql?featureName=SearchOneWayItinerariesQuery"
+)
+KIWI_ONEWAY_QUERY = """
+query SearchOneWayItinerariesQuery($search: SearchOnewayInput!, $filter: ItinerariesFilterInput, $options: ItinerariesOptionsInput) {
+  onewayItineraries(search: $search, filter: $filter, options: $options) {
+    __typename
+    ... on AppError { error: message }
+    ... on Itineraries {
+      itineraries {
+        ... on ItineraryOneWay {
+          price { amount }
+          sector {
+            sectorSegments {
+              segment {
+                code
+                carrier { code name }
+                source {
+                  station { code name gps { lat lng } city { name country { code name } } }
+                  localTime
+                }
+                destination {
+                  station { code name gps { lat lng } city { name country { code name } } }
+                  localTime
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 KIWI_GRAPHQL_URL = (
     "https://api.skypicker.com/umbrella/v2/graphql?featureName=SearchReturnItinerariesQuery"
@@ -552,6 +662,9 @@ def score_trip(
     booking_links = build_booking_links(outbound, inbound, provider_booking_url)
     booking_urls = [url for _, url in booking_links]
 
+    metro_key, metro_name = get_metro_info(outbound.destination, route.city_name)
+    is_dest_airport_swap = outbound.destination != inbound.origin
+
     return ScoredTrip(
         outbound=outbound,
         inbound=inbound,
@@ -584,6 +697,9 @@ def score_trip(
         is_mixed_airline=is_mixed_airline,
         source=source,
         booking_links=booking_links,
+        metro_key=metro_key,
+        metro_name=metro_name,
+        is_dest_airport_swap=is_dest_airport_swap,
     )
 
 
@@ -813,8 +929,84 @@ def parse_kiwi_itineraries(
     return parsed
 
 
+def parse_kiwi_oneway_itineraries(
+    payload: dict, currency: str, direction: str = "outbound"
+) -> List[Tuple[DailyFare, RouteInfo]]:
+    """Parse Kiwi GraphQL `onewayItineraries` response into direct (DailyFare, RouteInfo) pairs."""
+    data = (payload or {}).get("data") or {}
+    ow = data.get("onewayItineraries") or {}
+    if ow.get("__typename") != "Itineraries":
+        return []
+
+    parsed: List[Tuple[DailyFare, RouteInfo]] = []
+    for item in ow.get("itineraries") or []:
+        segs = (item.get("sector") or {}).get("sectorSegments") or []
+        if len(segs) != 1:
+            continue
+        seg = segs[0].get("segment") or {}
+        price_raw = (item.get("price") or {}).get("amount")
+        if price_raw is None:
+            continue
+        try:
+            price = float(price_raw)
+        except (TypeError, ValueError):
+            continue
+
+        src = seg.get("source") or {}
+        dst = seg.get("destination") or {}
+        src_st = src.get("station") or {}
+        dst_st = dst.get("station") or {}
+        if not (
+            src_st.get("code")
+            and dst_st.get("code")
+            and src.get("localTime")
+            and dst.get("localTime")
+        ):
+            continue
+
+        carrier = seg.get("carrier") or {}
+        c_code = (carrier.get("code") or "").upper()
+        dep_dt = datetime.fromisoformat(src["localTime"][:19])
+        arr_dt = datetime.fromisoformat(dst["localTime"][:19])
+        flight_no = f"{c_code} {seg['code']}" if seg.get("code") else None
+
+        fare = DailyFare(
+            origin=src_st["code"].upper(),
+            destination=dst_st["code"].upper(),
+            day=dep_dt.date(),
+            departure_time=dep_dt,
+            arrival_time=arr_dt,
+            price=price,
+            currency=currency.upper(),
+            carrier_code=c_code,
+            carrier_name=carrier.get("name") or c_code,
+            flight_number=flight_no,
+        )
+
+        # For outbound legs the destination airport is the foreign city; for inbound legs it's the origin airport
+        city_st = dst_st if direction == "outbound" else src_st
+        city = city_st.get("city") or {}
+        country = city.get("country") or {}
+        gps = city_st.get("gps") or {}
+        route = RouteInfo(
+            origin=fare.origin if direction == "outbound" else fare.destination,
+            destination=city_st["code"].upper(),
+            destination_name=city_st.get("name") or city_st["code"].upper(),
+            city_name=city.get("name") or city_st.get("name") or city_st["code"].upper(),
+            country_code=(country.get("code") or "").upper(),
+            country_name=country.get("name") or "",
+            latitude=gps.get("lat"),
+            longitude=gps.get("lng"),
+        )
+        parsed.append((fare, route))
+
+    return parsed
+
+
 class KiwiMultiAirlineClient:
     """Queries Kiwi.com's public CORS-enabled GraphQL API for non-Ryanair direct flights."""
+
+    supports_oneway = True
 
     def __init__(self, timeout: float = 15.0):
         self.timeout = timeout
@@ -830,6 +1022,59 @@ class KiwiMultiAirlineClient:
             })
             self._local.session = sess
         return sess
+
+    def search_country_oneway(
+        self,
+        origins: Sequence[str],
+        country_code: str,
+        start_date: date,
+        end_date: date,
+        direction: str = "outbound",
+        currency: str = "EUR",
+        exclude_carriers: Optional[Sequence[str]] = None,
+        limit: int = 50,
+    ) -> List[Tuple[DailyFare, RouteInfo]]:
+        home_ids = [f"Station:airport:{o.upper()}" for o in origins]
+        country_ids = [f"Country:{country_code.upper()}"]
+        src_ids, dst_ids = (home_ids, country_ids) if direction == "outbound" else (country_ids, home_ids)
+
+        flt: dict = {"maxStopsCount": 0, "limit": limit}
+        if exclude_carriers:
+            flt["excludeCarriers"] = [c.upper() for c in exclude_carriers]
+
+        variables = {
+            "search": {
+                "itinerary": {
+                    "source": {"ids": src_ids},
+                    "destination": {"ids": dst_ids},
+                    "outboundDepartureDate": {
+                        "start": f"{start_date.isoformat()}T00:00:00",
+                        "end": f"{end_date.isoformat()}T23:59:59",
+                    },
+                },
+                "passengers": {"adults": 1},
+                "cabinClass": {"cabinClass": "ECONOMY", "applyMixedClasses": False},
+            },
+            "filter": flt,
+            "options": {
+                "currency": currency.lower(),
+                "locale": "en",
+                "partner": "skypicker",
+                "sortBy": "PRICE",
+                "sortOrder": "ASCENDING",
+            },
+        }
+        sess = self._get_session()
+        resp = sess.post(
+            KIWI_ONEWAY_URL,
+            json={"query": KIWI_ONEWAY_QUERY, "variables": variables},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("errors"):
+            raise RuntimeError(f"Kiwi oneway GraphQL error for {country_code}: {payload['errors'][0]}")
+        return parse_kiwi_oneway_itineraries(payload, currency, direction=direction)
 
     def search_country(
         self,
@@ -1070,6 +1315,8 @@ class FlightFinder:
         best_per_destination: bool = False,
         include_other_airlines: bool = True,
         airlines: Optional[Sequence[str]] = None,
+        allow_cross_airline: bool = True,
+        allow_metro_pairing: bool = True,
     ) -> Tuple[List[ScoredTrip], List[HolidayOpportunity]]:
         norm_origins = list(dict.fromkeys(o.strip().upper() for o in origins if o.strip()))
         if not norm_origins:
@@ -1111,6 +1358,8 @@ class FlightFinder:
         inbound_by_dest: Dict[str, List[DailyFare]] = {}
         route_meta: Dict[str, RouteInfo] = {}
         kiwi_trips_raw: List[ProviderRoundTrip] = []
+        kiwi_out_legs: List[Tuple[DailyFare, RouteInfo]] = []
+        kiwi_in_legs: List[Tuple[DailyFare, RouteInfo]] = []
 
         def _fetch_ryanair() -> None:
             routes_by_origin: Dict[str, List[RouteInfo]] = {}
@@ -1170,6 +1419,41 @@ class FlightFinder:
             if not self.kiwi_client:
                 return
             exclude_fr = ["FR"] if want_ryanair else None
+            use_oneway = getattr(self.kiwi_client, "supports_oneway", False) is True
+            if use_oneway:
+                jobs = [
+                    (cc, direction)
+                    for cc in kiwi_countries
+                    for direction in ("outbound", "inbound")
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, self.max_workers)) as ex:
+                    future_map = {
+                        ex.submit(
+                            self.kiwi_client.search_country_oneway,
+                            norm_origins,
+                            cc,
+                            start_date,
+                            end_date,
+                            direction,
+                            self.currency,
+                            exclude_fr,
+                            50,
+                        ): (cc, direction)
+                        for cc, direction in jobs
+                    }
+                    for fut in concurrent.futures.as_completed(future_map):
+                        cc, direction = future_map[fut]
+                        try:
+                            rows = fut.result()
+                        except Exception as exc:
+                            logger.warning("Kiwi oneway %s failed for %s: %s", direction, cc, exc)
+                            continue
+                        if direction == "outbound":
+                            kiwi_out_legs.extend(rows)
+                        else:
+                            kiwi_in_legs.extend(rows)
+                return
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, self.max_workers)) as ex:
                 future_map = {
                     ex.submit(
@@ -1230,28 +1514,86 @@ class FlightFinder:
             if existing is None or scored.total_price < existing.total_price:
                 deduped_trips[key] = scored
 
-        # 3a. Exhaustively pair Ryanair legs
-        for dest, out_fares in outbound_by_dest.items():
-            in_fares = inbound_by_dest.get(dest)
-            if not in_fares:
+        # 3a. Merge Kiwi one-way legs into unified leg pools (enables FR+W6/BT/DY + same-city metro pairing!)
+        for fare, route in kiwi_out_legs:
+            dest = route.destination
+            if dest in exclude_set or dest in norm_origins:
                 continue
+            if dest_filter is not None:
+                if dest not in dest_filter and route.country_code not in dest_filter:
+                    continue
+            elif not matches_destination_preset(route, preset):
+                continue
+            if start_date <= fare.day <= end_date:
+                outbound_by_dest.setdefault(dest, []).append(fare)
+                route_meta.setdefault(dest, route)
+
+        for fare, route in kiwi_in_legs:
+            dest = route.destination
+            if dest in exclude_set or dest in norm_origins:
+                continue
+            if dest_filter is not None:
+                if dest not in dest_filter and route.country_code not in dest_filter:
+                    continue
+            elif not matches_destination_preset(route, preset):
+                continue
+            if start_date <= fare.day <= end_date:
+                inbound_by_dest.setdefault(dest, []).append(fare)
+                route_meta.setdefault(dest, route)
+
+        # Deduplicate legs and group by metro city (when allow_metro_pairing=True) or airport code
+        outbound_by_group: Dict[str, Dict[Tuple, DailyFare]] = {}
+        inbound_by_group: Dict[str, Dict[Tuple, DailyFare]] = {}
+        for dest, fares in outbound_by_dest.items():
             route = route_meta[dest]
-            for out_f in out_fares:
-                if outbound_weekdays is not None and out_f.day.weekday() not in outbound_weekdays:
+            metro_key, _ = get_metro_info(dest, route.city_name)
+            gkey = metro_key if allow_metro_pairing else dest
+            bucket = outbound_by_group.setdefault(gkey, {})
+            for f in fares:
+                if outbound_weekdays is not None and f.day.weekday() not in outbound_weekdays:
                     continue
-                if avoid_redeye and out_f.departure_time.time() < time(6, 30):
+                if avoid_redeye and f.departure_time.time() < time(6, 30):
                     continue
-                for in_f in in_fares:
+                lkey = (f.origin, f.destination, f.departure_time, f.carrier_code)
+                prev = bucket.get(lkey)
+                if prev is None or (f.price or float("inf")) < (prev.price or float("inf")):
+                    bucket[lkey] = f
+
+        for dest, fares in inbound_by_dest.items():
+            route = route_meta[dest]
+            metro_key, _ = get_metro_info(dest, route.city_name)
+            gkey = metro_key if allow_metro_pairing else dest
+            bucket = inbound_by_group.setdefault(gkey, {})
+            for f in fares:
+                if inbound_weekdays is not None and f.day.weekday() not in inbound_weekdays:
+                    continue
+                if avoid_redeye and f.departure_time.time() < time(6, 30):
+                    continue
+                lkey = (f.origin, f.destination, f.departure_time, f.carrier_code)
+                prev = bucket.get(lkey)
+                if prev is None or (f.price or float("inf")) < (prev.price or float("inf")):
+                    bucket[lkey] = f
+
+        # 3b. Exhaustively pair unified outbound & inbound legs across airlines and same-city airports
+        for gkey, out_map in outbound_by_group.items():
+            in_map = inbound_by_group.get(gkey)
+            if not in_map:
+                continue
+            in_list = list(in_map.values())
+            for out_f in out_map.values():
+                out_group = _airline_group_key(out_f.carrier_code)
+                route = route_meta[out_f.destination]
+                for in_f in in_list:
                     if in_f.day < out_f.day:
                         continue
                     nights = (in_f.day - out_f.day).days
                     if nights < min_nights or nights > max_nights:
                         continue
+                    if not allow_metro_pairing and out_f.destination != in_f.origin:
+                        continue
                     if not allow_open_jaw and out_f.origin != in_f.destination:
                         continue
-                    if inbound_weekdays is not None and in_f.day.weekday() not in inbound_weekdays:
-                        continue
-                    if avoid_redeye and in_f.departure_time.time() < time(6, 30):
+                    if not allow_cross_airline and out_group != _airline_group_key(in_f.carrier_code):
                         continue
                     if in_f.departure_time <= out_f.arrival_time + timedelta(hours=3):
                         continue
@@ -1259,6 +1601,12 @@ class FlightFinder:
                     if max_price is not None and total_p > max_price:
                         continue
 
+                    trip_src = (
+                        "ryanair"
+                        if out_f.carrier_code in AIRLINE_ALIASES["ryanair"]
+                        and in_f.carrier_code in AIRLINE_ALIASES["ryanair"]
+                        else "kiwi"
+                    )
                     _consider_trip(
                         score_trip(
                             outbound=out_f,
@@ -1268,11 +1616,11 @@ class FlightFinder:
                             free_departure_after=free_departure_after,
                             free_arrival_before=free_arrival_before,
                             weights=weights,
-                            source="ryanair",
+                            source=trip_src,
                         )
                     )
 
-        # 3b. Score & merge Kiwi multi-airline round-trips
+        # 3c. Merge pre-paired Kiwi round-trips (used when fallback client only supports round-trip)
         for out_f, in_f, route, total_price, booking_url in kiwi_trips_raw:
             dest = route.destination
             if dest in exclude_set or dest in norm_origins:
@@ -1287,7 +1635,11 @@ class FlightFinder:
             nights = (in_f.day - out_f.day).days
             if nights < min_nights or nights > max_nights:
                 continue
+            if not allow_metro_pairing and out_f.destination != in_f.origin:
+                continue
             if not allow_open_jaw and out_f.origin != in_f.destination:
+                continue
+            if not allow_cross_airline and _airline_group_key(out_f.carrier_code) != _airline_group_key(in_f.carrier_code):
                 continue
             if outbound_weekdays is not None and out_f.day.weekday() not in outbound_weekdays:
                 continue
@@ -1319,12 +1671,25 @@ class FlightFinder:
             )
 
         trips = list(deduped_trips.values())
+
+        # 4. Compute percentile price verdicts per metro route (±30 days)
+        prices_by_metro: Dict[str, List[Tuple[date, float]]] = {}
+        for t in trips:
+            prices_by_metro.setdefault(t.metro_key, []).append((t.outbound.day, t.total_price))
+        for t in trips:
+            comparable = [
+                p
+                for d, p in prices_by_metro[t.metro_key]
+                if abs((d - t.outbound.day).days) <= 30
+            ]
+            t.price_rating = rate_price(t.total_price, comparable)
+
         self._sort_trips(trips, sort_by)
         if best_per_destination:
             seen_dest: Set[str] = set()
             deduped_dest: List[ScoredTrip] = []
             for trip in trips:
-                dest_code = trip.outbound.destination
+                dest_code = trip.metro_key if allow_metro_pairing else trip.outbound.destination
                 if dest_code in seen_dest:
                     continue
                 seen_dest.add(dest_code)
@@ -1373,6 +1738,17 @@ def _format_trip(idx: int, trip: ScoredTrip) -> str:
     else:
         airline_tag = f"[{trip.outbound_carrier_name} · {trip.outbound_carrier_code}]"
 
+    swap_tag = (
+        f" [in {trip.outbound.destination} / out {trip.inbound.origin}]"
+        if trip.is_dest_airport_swap
+        else ""
+    )
+    verdict_tag = ""
+    if trip.price_rating and trip.price_rating.verdict in {"great", "good", "expensive"}:
+        lbl = trip.price_rating.verdict.capitalize()
+        sign = "+" if trip.price_rating.delta_pct > 0 else ""
+        verdict_tag = f" | {lbl} ({sign}{trip.price_rating.delta_pct}% vs median)"
+    display_city = trip.metro_name or trip.city_name
     out_dt = trip.outbound.departure_time
     out_arr = trip.outbound.arrival_time
     in_dt = trip.inbound.departure_time
@@ -1385,9 +1761,9 @@ def _format_trip(idx: int, trip: ScoredTrip) -> str:
     out_p = f" ({trip.outbound.price:.2f} {trip.currency})" if trip.outbound.price is not None else ""
     in_p = f" ({trip.inbound.price:.2f} {trip.currency})" if trip.inbound.price is not None else ""
     return (
-        f"{idx:2d}. {trip.city_name} ({trip.outbound.destination}, {trip.country_code}) "
-        f"{airline_tag}{open_jaw_tag} "
-        f"— {trip.total_price:.2f} {trip.currency} | Score {trip.overall_score:.1f} "
+        f"{idx:2d}. {display_city} ({trip.outbound.destination}, {trip.country_code}) "
+        f"{airline_tag}{swap_tag}{open_jaw_tag} "
+        f"— {trip.total_price:.2f} {trip.currency}{verdict_tag} | Score {trip.overall_score:.1f} "
         f"(P:{trip.price_score:.0f} L:{trip.leave_score:.0f} T:{trip.timing_score:.0f})\n"
         f"    {trip.leave_days} leave day(s) | {trip.nights} nights | "
         f"{trip.usable_dest_days:.1f} usable days | {trip.price_per_usable_day:.0f} {trip.currency}/day{hol}\n"
@@ -1414,6 +1790,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--destinations", nargs="*", default=None, help="Airport or country codes")
     parser.add_argument("--exclude", nargs="*", default=None, help="Airport codes to exclude")
     parser.add_argument("--no-open-jaw", action="store_true")
+    parser.add_argument("--no-cross-airline", action="store_true", help="Disallow pairing different airlines")
+    parser.add_argument("--no-metro-pairing", action="store_true", help="Disallow pairing different airports in same city")
     parser.add_argument("--ryanair-only", action="store_true", help="Skip Kiwi multi-airline scan")
     parser.add_argument(
         "--airlines",
@@ -1468,6 +1846,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             best_per_destination=args.best_per_destination,
             include_other_airlines=not args.ryanair_only,
             airlines=args.airlines,
+            allow_cross_airline=not args.no_cross_airline,
+            allow_metro_pairing=not args.no_metro_pairing,
         )
     finally:
         finder.close()

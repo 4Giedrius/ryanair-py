@@ -10,7 +10,10 @@ from flight_finder import (
     calculate_timing_metrics,
     expand_airline_codes,
     find_holiday_opportunities,
+    get_metro_info,
     parse_kiwi_itineraries,
+    parse_kiwi_oneway_itineraries,
+    rate_price,
     score_trip,
 )
 from ryanair.types import DailyFare, RouteInfo
@@ -433,6 +436,111 @@ class TestFlightFinderLogic(unittest.TestCase):
         )
         self.assertEqual(len(mixed_only), 1)
         self.assertTrue(mixed_only[0].is_mixed_airline)
+
+    def test_cross_airline_metro_pairing_and_price_rating(self):
+        self.assertEqual(get_metro_info("BGY", "Bergamo"), ("MILAN", "Milan"))
+        self.assertEqual(get_metro_info("MXP", "Milan Malpensa"), ("MILAN", "Milan"))
+        self.assertEqual(get_metro_info("STN", "London Stansted"), ("LONDON", "London"))
+        self.assertEqual(get_metro_info("LTN", "London Luton"), ("LONDON", "London"))
+
+        # Test Kiwi one-way parser including GPS coordinates
+        ow_payload = {
+            "data": {
+                "onewayItineraries": {
+                    "__typename": "Itineraries",
+                    "itineraries": [
+                        {
+                            "price": {"amount": "24"},
+                            "sector": {
+                                "sectorSegments": [
+                                    {
+                                        "segment": {
+                                            "code": "2211",
+                                            "carrier": {"code": "W6", "name": "Wizz Air"},
+                                            "source": {
+                                                "station": {
+                                                    "code": "MXP",
+                                                    "name": "Milan Malpensa",
+                                                    "gps": {"lat": 45.63, "lng": 8.72},
+                                                    "city": {"name": "Milan", "country": {"code": "IT", "name": "Italy"}},
+                                                },
+                                                "localTime": "2027-02-07T18:00:00",
+                                            },
+                                            "destination": {
+                                                "station": {"code": "VNO", "name": "Vilnius"},
+                                                "localTime": "2027-02-07T21:45:00",
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+            }
+        }
+        in_legs = parse_kiwi_oneway_itineraries(ow_payload, "EUR", direction="inbound")
+        self.assertEqual(len(in_legs), 1)
+        wizz_in_fare, wizz_in_route = in_legs[0]
+        self.assertEqual(wizz_in_fare.price, 24.0)
+        self.assertEqual(wizz_in_route.destination, "MXP")
+        self.assertAlmostEqual(wizz_in_route.latitude, 45.63, places=2)
+
+        # Pair Ryanair VNO->BGY outbound with Wizz Air MXP->VNO inbound across Milan metro!
+        mock_api = Mock()
+        bgy_route = RouteInfo("VNO", "BGY", "Milan Bergamo", "Bergamo", "IT", "Italy")
+        mock_api.get_routes.return_value = [bgy_route]
+        mock_api.get_round_trip_cheapest_per_day.return_value = (
+            [DailyFare("VNO", "BGY", date(2027, 2, 5), datetime(2027, 2, 5, 19, 0), datetime(2027, 2, 5, 20, 35), 22.0, "EUR")],
+            [DailyFare("BGY", "VNO", date(2027, 2, 7), datetime(2027, 2, 7, 10, 0), datetime(2027, 2, 7, 13, 30), 80.0, "EUR")],
+        )
+
+        mock_kiwi = Mock()
+        mock_kiwi.supports_oneway = True
+        mock_kiwi.search_country_oneway.side_effect = lambda origins, cc, s, e, direction, *args: (
+            [] if direction == "outbound" else in_legs
+        )
+
+        finder = FlightFinder(currency="EUR", api=mock_api, kiwi_client=mock_kiwi, max_workers=2)
+        trips, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["IT"], holiday_country="",
+            allow_cross_airline=True, allow_metro_pairing=True,
+        )
+        self.assertEqual(len(trips), 2)
+        best = trips[0]
+        self.assertTrue(best.is_mixed_airline)
+        self.assertTrue(best.is_dest_airport_swap)
+        self.assertEqual(best.metro_key, "MILAN")
+        self.assertEqual(best.total_price, 46.0)
+        self.assertEqual(best.booking_links[0][0], "Book Out (Ryanair)")
+        self.assertEqual(best.booking_links[1][0], "Book Back (Wizz Air)")
+        self.assertTrue(all("kiwi.com" not in u for _, u in best.booking_links))
+
+        # Turning off cross-airline or metro pairing excludes the FR/W6 BGY/MXP combo
+        no_cross, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["IT"], holiday_country="",
+            allow_cross_airline=False, allow_metro_pairing=True,
+        )
+        self.assertEqual(len(no_cross), 1)
+        self.assertFalse(no_cross[0].is_mixed_airline)
+
+        no_metro, _ = finder.search(
+            origins=["VNO"], start_date=date(2027, 2, 1), end_date=date(2027, 2, 28),
+            min_nights=2, max_nights=5, destinations=["IT"], holiday_country="",
+            allow_cross_airline=True, allow_metro_pairing=False,
+        )
+        self.assertEqual(len(no_metro), 1)
+        self.assertFalse(no_metro[0].is_dest_airport_swap)
+
+        # Price rating percentiles
+        self.assertEqual(rate_price(50, [40, 50, 60]).verdict, "unknown")
+        samples = [30, 40, 50, 60, 70, 80, 90, 100]
+        self.assertEqual(rate_price(25, samples).verdict, "great")
+        self.assertEqual(rate_price(45, samples).verdict, "good")
+        self.assertEqual(rate_price(65, samples).verdict, "typical")
+        self.assertEqual(rate_price(95, samples).verdict, "expensive")
 
 
 if __name__ == "__main__":

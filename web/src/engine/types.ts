@@ -25,7 +25,7 @@ export interface DailyFare {
   day: string; // YYYY-MM-DD
   departureTime: string; // YYYY-MM-DDTHH:MM:SS (origin local wall-clock)
   arrivalTime: string; // YYYY-MM-DDTHH:MM:SS (dest local wall-clock)
-  price: number | null; // null when provider only supplies total round-trip price
+  price: number | null;
   currency: string;
   carrierCode: string;
   carrierName: string;
@@ -48,6 +48,17 @@ export interface ProviderRoundTrip {
   providerBookingUrl?: string;
 }
 
+export interface PriceRating {
+  verdict: "great" | "good" | "typical" | "expensive" | "unknown";
+  cheaperThan: number;
+  deltaPct: number;
+  median: number | null;
+  sampleCount: number;
+  min: number | null;
+  p25: number | null;
+  p75: number | null;
+}
+
 export type DayKind =
   | "weekend"
   | "holiday"
@@ -67,9 +78,12 @@ export interface ScoredTrip {
   inbound: DailyFare;
   destinationName: string;
   cityName: string;
+  metroKey: string;
+  metroName: string;
   countryCode: string;
   countryName: string;
   isOpenJaw: boolean;
+  isDestAirportSwap: boolean;
   isMixedAirline: boolean;
   outboundCarrierCode: string;
   outboundCarrierName: string;
@@ -92,7 +106,35 @@ export interface ScoredTrip {
   leaveScore: number;
   timingScore: number;
   overallScore: number;
+  priceRating?: PriceRating;
+  latitude: number | null;
+  longitude: number | null;
   bookingUrls: string[];
+  bookingLinks: BookingLink[];
+}
+
+export interface WatchedTrip {
+  id: string;
+  savedAt: number;
+  metroName: string;
+  countryCode: string;
+  outOrigin: string;
+  outDest: string;
+  outDay: string;
+  outDepTime: string;
+  outArrTime: string;
+  outCarrier: string;
+  outCarrierName: string;
+  inOrigin: string;
+  inDest: string;
+  inDay: string;
+  inDepTime: string;
+  inArrTime: string;
+  inCarrier: string;
+  inCarrierName: string;
+  savedPrice: number;
+  currency: string;
+  leaveDays: number;
   bookingLinks: BookingLink[];
 }
 
@@ -114,11 +156,16 @@ export interface FareMatrix {
   routeMeta: Record<string, RouteInfo>;
   outboundByDest: Record<string, DailyFare[]>;
   inboundByDest: Record<string, DailyFare[]>;
+  outboundLegs?: DailyFare[];
+  inboundLegs?: DailyFare[];
+  cityCoords?: Record<string, { lat: number; lng: number }>;
   providerTrips: ProviderRoundTrip[];
   fetchedAt: number;
   failedRoutes: string[];
 }
 
+export type AppTab = "trips" | "day" | "watched";
+export type TripDisplayView = "list" | "map";
 export type DestinationPreset = "all" | "warm" | "islands" | "cities";
 export type WeightsPreset = "balanced" | "budget" | "leave" | "timing";
 export type SortBy = "overall" | "leave" | "price" | "value" | "timing" | "date";
@@ -131,8 +178,10 @@ export interface SearchFilterParams {
   minNights: number;
   maxNights: number;
   allowOpenJaw: boolean;
+  allowCrossAirline: boolean;
+  allowMetroPairing: boolean;
   includeOtherAirlines: boolean;
-  selectedAirlines: string[]; // empty = all airlines
+  selectedAirlines: string[];
   holidayCountry: string;
   currency: string;
   preset: DestinationPreset;
@@ -141,12 +190,21 @@ export interface SearchFilterParams {
   maxPrice: number | null;
   maxLeaveDays: number | null;
   avoidRedeye: boolean;
-  outboundWeekdays: number[]; // 0=Mon..6=Sun (empty = all)
-  inboundWeekdays: number[]; // 0=Mon..6=Sun (empty = all)
-  freeDepartureAfter: string | null; // "17:00" or null
-  freeArrivalBefore: string | null; // "09:00" or null
+  outboundWeekdays: number[];
+  inboundWeekdays: number[];
+  freeDepartureAfter: string | null;
+  freeArrivalBefore: string | null;
   weightsPreset: WeightsPreset;
   sortBy: SortBy;
   viewMode: ViewMode;
   activeWindow: { startDate: string; endDate: string } | null;
+}
+
+export interface OneDayDeparture {
+  fare: DailyFare;
+  route: RouteInfo;
+  metroKey: string;
+  metroName: string;
+  bookingLink: BookingLink;
+  priceRating: PriceRating;
 }
